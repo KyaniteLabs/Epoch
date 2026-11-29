@@ -1,0 +1,1 @@
+planted/PlantedSorry.lean:25:8: error: declaration uses `sorry`
