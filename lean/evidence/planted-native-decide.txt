@@ -1,0 +1,4 @@
+planted/PlantedNativeDecide.lean:27:2: error: Expected type must not contain free variables
+  EpochLean.percentileIndex (2 * m) 50 = m
+
+Hint: Use the `+revert` option to automatically clean up and revert free variables
