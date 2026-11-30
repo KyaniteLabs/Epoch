@@ -66,6 +66,16 @@ feedback_fixture_protocol:
     "$QA_WORK/batch-estimate.json")
 
     export ESTIMATE_ID BATCH_ESTIMATE_ID'
+  share_data_prepare: 'node dist/index.js reference-class-estimate --task-type bugfix --complexity 2 --scope medium
+    > "$QA_WORK/typed-estimate.json"
+
+    TYPED_ESTIMATE_ID=$(python3 -c ''import json,sys; print(json.load(open(sys.argv[1]))["data"]["feedbackRef"])'' "$QA_WORK/typed-estimate.json")
+
+    TYPED_ACTUAL_HOURS=$(python3 -c ''import json,sys; from decimal import Decimal; print(Decimal(str(json.load(open(sys.argv[1]))["data"]["correctedEstimate"]))*2)'' "$QA_WORK/typed-estimate.json")
+
+    node dist/index.js record-actual --estimate-id "$TYPED_ESTIMATE_ID" --actual-hours "$TYPED_ACTUAL_HOURS"
+
+    export TYPED_ESTIMATE_ID TYPED_ACTUAL_HOURS'
   other_surfaces: For MCP/HTTP generate two fresh PERT estimates through that same transport; capture each returned
     data.feedbackRef into ESTIMATE_ID and BATCH_ESTIMATE_ID for that surface. Substitute exact values in JSON, never
     literal placeholders or synthetic ids.
@@ -1036,9 +1046,27 @@ cli_maintenance:
     quote: 'epoch telemetry disable    # Opt out'
 - id: share-data
   surface: cli
-  command: node dist/index.js share-data --validate --description "QA synthetic fixture export" --output "$QA_WORK/artifacts/community.json"
-  expected: Local export validates schema and strips identifiers; no PR or external submission.
+  command: 'node dist/index.js share-data --validate --default-complexity 3 --description "QA synthetic fixture export"
+    --output "$QA_WORK/artifacts/community.json"
+
+    python3 -c ''import json,sys; d=json.load(open(sys.argv[1])); rs=d["records"]; ok=[r for r in rs if r["task_type"] in ("feature","bugfix","refactor","migration","infrastructure","documentation","testing","design") and isinstance(r["complexity"],int) and 1<=r["complexity"]<=5]; assert rs and len(ok)==len(rs); print("exported",len(rs),"records; complexities",sorted(r["complexity"] for r in rs))'' "$QA_WORK/artifacts/community.json"'
+  expected: 'Exit 0; stdout ok=true, validated=true, schema=estimation-record, skipped.invalidTaskType=0, skipped.invalidHours=0;
+    recordCount >= 1 and equal to the matched estimate/actual pairs in $QA_WORK/data-cli (3 when the fixture protocol and
+    the earlier CLI record-actual paths ran: the two PERT pairs, exportable only because --default-complexity 3 supplies
+    the complexity PERT never records, plus the typed bugfix pair at complexity 2). The assertion step prints "exported
+    N records; complexities [...]". The file carries only task_type, integer complexity 1-5, estimated_hours,
+    actual_hours, a date-only timestamp and contributor_id -- no estimate ids, notes, source text or team ids. Without
+    --default-complexity a PERT-only ledger exits 1 "No exportable records found" even when actuals exist (open_questions).'
   sources:
+  - file: src/lib/community-export.ts
+    line: 115
+    quote: 'if (complexity === null || complexity === undefined) {'
+  - file: src/lib/community-export.ts
+    line: 117
+    quote: complexity = options.defaultComplexity;
+  - file: src/entries/cli.ts
+    line: 778
+    quote: '"--default-complexity <n>",'
   - file: README.md
     line: 818
     quote: epoch share-data --description "Anonymized Epoch usage export" --validate
@@ -1531,8 +1559,12 @@ restricted_paths:
 - id: telemetry-enable
   surface: cli
   command: node dist/index.js telemetry enable
-  expected: In an unattended run without consent, refuse rather than opt in. A positive consent path needs a human-owned
-    isolated fixture decision.
+  expected: 'Unattended (stdin not a TTY, EPOCH_TELEMETRY=0): exit 1, stderr "needs an interactive terminal to show the
+    consent prompt", and no config file is written -- the product refuses rather than opts in. Positive consent path is
+    specified but NOT executed by an unattended run (open_questions, owner Product, decide by 2026-12-07): in an isolated
+    HOME and data dir with a loopback endpoint, `node dist/index.js telemetry enable --yes --endpoint
+    http://127.0.0.1:3099/v1/telemetry` must print ok=true and set telemetry.enabled=true in $EPOCH_DATA_DIR/config.json,
+    and the interactive variant must require the literal answer yes or y. Never a non-loopback endpoint.'
   sources:
   - file: README.md
     line: 786
@@ -1541,6 +1573,12 @@ restricted_paths:
       Agent/headless operators opt in out-of-band by setting `EPOCH_TELEMETRY=1` in the server''s environment before
       the agent starts (see [Agent-First](#agent-first)). Either way, consent belongs to the person who configures
       the deployment.'
+  - file: src/entries/cli.ts
+    line: 592
+    quote: if (!process.stdin.isTTY) {
+  - file: src/entries/cli.ts
+    line: 641
+    quote: 'if (answer.toLowerCase() !== "yes" && answer.toLowerCase() !== "y") {'
   status: BLOCKED_consent_for_positive_path
 - id: telemetry-local-endpoint
   surface: cli
@@ -1553,12 +1591,23 @@ restricted_paths:
 - id: telemetry-submit
   surface: cli
   command: node dist/index.js telemetry submit
-  expected: With telemetry disabled, no submission. Positive synthetic local-receiver admission needs an explicit
-    isolated consent fixture first.
+  expected: 'With telemetry disabled (EPOCH_TELEMETRY=0): exit 1, {ok:false, recordCount:0, error:"telemetry not
+    enabled"} and nothing is sent. Positive synthetic loopback admission is specified but NOT executed until the consent
+    decision is recorded (open_questions, owner Product, decide by 2026-12-07): after a consented enable in an isolated
+    data dir, `EPOCH_TELEMETRY=1 node dist/index.js telemetry submit --endpoint http://127.0.0.1:3099/v1/telemetry
+    --force` with at least one matched pair must return ok=true, recordCount >= 1, accepted 0, quarantined = recordCount,
+    and the receiver data dir''s telemetry-quarantine.jsonl must gain exactly recordCount lines. No non-loopback endpoint
+    may be configured.'
   sources:
   - file: docs/TELEMETRY.md
     line: 173
     quote: 'Submits the queued anonymized records to the configured endpoint:'
+  - file: src/lib/telemetry-submit.ts
+    line: 222
+    quote: if (!isTelemetryEnabled()) {
+  - file: src/lib/telemetry-receiver.ts
+    line: 537
+    quote: 'const expected = createHmac("sha256", installationId).update(rawBody).digest("hex");'
   status: BLOCKED_positive_consent_fixture_required
 - id: delete-data
   surface: cli
@@ -1572,14 +1621,45 @@ restricted_paths:
   status: discovery_only
 - id: self-improve
   surface: cli
-  command: node dist/index.js self-improve --help
-  expected: Help only; positive learned-factor execution needs a curated chronological estimate/actual fixture,
-    with before/after assertions rather than a fabricated improvement.
+  command: 'mkdir -p "$QA_WORK/data-self-improve"
+
+    EPOCH_DATA_DIR="$QA_WORK/data-self-improve" node dist/index.js self-improve > "$QA_WORK/artifacts/self-improve-before.json"
+
+    cp "$QA_WORK/data-self-improve/reference-database.json" "$QA_WORK/artifacts/reference-database.before.json"
+
+    for spec in bugfix:2 bugfix:2 bugfix:2 refactor:1 refactor:1 refactor:1 documentation:1.5 documentation:1.5; do task=${spec%%:*}; mult=${spec#*:};
+    EPOCH_DATA_DIR="$QA_WORK/data-self-improve" node dist/index.js reference-class-estimate --task-type "$task" --complexity 3 --scope medium > "$QA_WORK/artifacts/si-estimate.json";
+    set -- $(python3 -c ''import json,sys; from decimal import Decimal; d=json.load(open(sys.argv[1]))["data"]; print(d["feedbackRef"], Decimal(str(d["correctedEstimate"]))*Decimal(sys.argv[2]))'' "$QA_WORK/artifacts/si-estimate.json" "$mult");
+    EPOCH_DATA_DIR="$QA_WORK/data-self-improve" node dist/index.js record-actual --estimate-id "$1" --actual-hours "$2" > /dev/null; done
+
+    EPOCH_DATA_DIR="$QA_WORK/data-self-improve" node dist/index.js self-improve > "$QA_WORK/artifacts/self-improve-after.json"
+
+    cp "$QA_WORK/data-self-improve/reference-database.json" "$QA_WORK/artifacts/reference-database.after.json"
+
+    python3 -c ''import json,sys; b=json.load(open(sys.argv[1])); a=json.load(open(sys.argv[2])); bundled=json.load(open("dist/reference-database.json"))["taskTypeCorrectionFactors"]; bt=b["taskTypeCorrectionFactors"]; at=a["taskTypeCorrectionFactors"]; assert bt==bundled, (bt, bundled); assert at["bugfix"]==2.0 and at["refactor"]==1.0, at; assert at["documentation"]==bt["documentation"], (bt, at); assert a["generatedAt"]!=b["generatedAt"]; print("before == bundled:", json.dumps(bt, sort_keys=True)); print("learned bugfix", at["bugfix"], "refactor", at["refactor"], "| documentation not relearned:", at["documentation"])'' "$QA_WORK/artifacts/reference-database.before.json" "$QA_WORK/artifacts/reference-database.after.json"'
+  expected: 'Isolated data dir ($QA_WORK/data-self-improve), so execution order cannot matter. Before: self-improve on the
+    empty ledger exits 0 and writes $EPOCH_DATA_DIR/reference-database.json whose taskTypeCorrectionFactors equal the
+    bundled dist/reference-database.json mapping -- no factor changes without data. Fixture: 8 chronological
+    reference-class-estimate / record-actual pairs at exact ratios (3 bugfix at 2.0, 3 refactor at 1.0, 2 documentation
+    at 1.5), each actual = multiple x the recorded correctedEstimate, none flagged. After: taskTypeCorrectionFactors.bugfix
+    = 2.0 and .refactor = 1.0 (median of >= 3 exact ratios); documentation is NOT relearned (n=2 < MIN_RECORDS_PER_FACTOR
+    3) and keeps its prior value; generatedAt advances. Factors are read from the artifacts, not from the CLI ok message.
+    The assertion step prints "before == bundled: {...}" and "learned bugfix 2.0 refactor 1.0 | documentation not
+    relearned: <prior value>". The checkout stays clean (git status --porcelain empty): self-improve writes only inside
+    EPOCH_DATA_DIR.'
   sources:
   - file: src/entries/cli.ts
     line: 407
     quote: .command("self-improve")
-  status: BLOCKED_calibration_population_fixture_required
+  - file: src/lib/self-improve.ts
+    line: 230
+    quote: const feedbackRecords = getCalibrationData(undefined, undefined, 180);
+  - file: src/lib/calibration-factors.ts
+    line: 10
+    quote: 'export const MIN_RECORDS_PER_FACTOR = 3;'
+  - file: src/lib/calibration-factors.ts
+    line: 47
+    quote: if (ratios.length < MIN_RECORDS_PER_FACTOR) continue;
 http_routes:
 - id: http-health
   surface: http
@@ -1591,12 +1671,27 @@ http_routes:
     quote: '| `GET /health` | Service health and version |'
 - id: http-v1-tools
   surface: http
-  command: curl --fail-with-body -sS http://127.0.0.1:3099/v1/tools
-  expected: HTTP 200; ok=true; 26 canonical schemas.
+  command: 'curl --fail-with-body -sS http://127.0.0.1:3099/v1/tools -o "$QA_WORK/artifacts/v1-tools.json"
+
+    curl --fail-with-body -sS http://127.0.0.1:3099/openapi.json -o "$QA_WORK/artifacts/openapi.json"
+
+    python3 -c ''import json,sys; t=json.load(open(sys.argv[1]))["tools"]; s=json.load(open(sys.argv[2])); names=sorted(x["name"] for x in t); p={k:v for k,v in s["paths"].items() if k.startswith("/v1/tools/")}; schemas=sorted(k[len("/v1/tools/"):] for k,v in p.items() if v["post"]["requestBody"]["content"]["application/json"]["schema"]); assert len(t)==26 and all(sorted(x)==["description","name"] and x["description"] for x in t); assert schemas==names; print("v1/tools:",len(t),"entries with keys name,description only; openapi request schemas:",len(schemas),"same names")'' "$QA_WORK/artifacts/v1-tools.json" "$QA_WORK/artifacts/openapi.json"'
+  expected: 'HTTP 200; ok=true; tools is exactly 26 entries and every entry has exactly the keys name and description (both
+    non-empty). Contract at this SHA: /v1/tools carries NO inputSchema; per-tool request schemas are served by GET
+    /openapi.json (26 POST paths /v1/tools/<name>, each with a JSON request schema, the same 26 names) and by MCP
+    tools/list inputSchema. The assertion step prints "v1/tools: 26 entries with keys name,description only; openapi
+    request schemas: 26 same names". inputSchema parity on /v1/tools is a Product-decided follow-up PR (open_questions);
+    re-tighten this expectation when it lands.'
   sources:
   - file: src/entries/http.ts
     line: 741
     quote: app.get("/v1/tools", (c) => {
+  - file: src/dispatcher/index.ts
+    line: 139
+    quote: 'export function listTools(): Array<{ name: string; description: string }> {'
+  - file: src/entries/http.ts
+    line: 482
+    quote: '? zodToJsonSchema(definition.inputSchema)'
 - id: http-.well-known-ai-plugin.json
   surface: http
   command: curl --fail-with-body -sS http://127.0.0.1:3099/.well-known/ai-plugin.json
@@ -1616,7 +1711,9 @@ http_routes:
 - id: http-openapi.json
   surface: http
   command: curl --fail-with-body -sS http://127.0.0.1:3099/openapi.json
-  expected: HTTP 200; Parseable OpenAPI 3.1 spec with expected tool/feedback routes.
+  expected: 'HTTP 200; Parseable OpenAPI 3.1 spec with expected tool/feedback routes: exactly 26 POST paths
+    /v1/tools/<name>, each with a requestBody application/json schema, plus /v1/feedback/record-actual,
+    /v1/feedback/batch-record-actuals, /v1/feedback/pending, /v1/feedback/health and /v1/telemetry.'
   sources:
   - file: README.md
     line: 731
@@ -1670,15 +1767,37 @@ http_routes:
     quote: const entries = (body as Record<string, unknown>)["entries"];
 - id: http-telemetry-admission
   surface: http
-  command: 'curl -sS -o "$QA_WORK/artifacts/telemetry-reject.json" -w ''%{http_code}\n'' http://127.0.0.1:3099/v1/telemetry
-    -H ''Content-Type: application/json'' --data ''{}'''
-  expected: Malformed unsigned empty payload is rejected; no admitted/production record. Positive signed synthetic
-    admission/quarantine remains BLOCKED until the test fixture is specified.
+  command: 'python3 -c ''import hashlib,hmac,json,sys; p={"schema_version":2,"installation_id":"qa-fixture-admission","epoch_version":"qa-fixture","generated_at":"2026-11-30T00:00:00.000Z","client_name":"qa-fixture","client_version":"0","transport":"rest","runtime_hint":"unknown","records":[{"task_type":"feature","complexity":3,"tool":"pert_estimate","estimated_hours":5,"actual_hours":7.5,"ratio":1.5,"date":"2026-11-30"},{"task_type":"bugfix","complexity":2,"tool":"reference_class_estimate","estimated_hours":10,"actual_hours":8,"ratio":0.8,"date":"2026-11-30"}]}; b=json.dumps(p,separators=(",",":")).encode(); open(sys.argv[1],"wb").write(b); open(sys.argv[2],"w").write(hmac.new(p["installation_id"].encode(),b,hashlib.sha256).hexdigest())'' "$QA_WORK/artifacts/telemetry-payload.json" "$QA_WORK/artifacts/telemetry-signature.txt"
+
+    curl -sS -o "$QA_WORK/artifacts/telemetry-admit.json" -w ''%{http_code}\n'' http://127.0.0.1:3099/v1/telemetry -H ''Content-Type: application/json'' -H "x-epoch-signature: $(cat "$QA_WORK/artifacts/telemetry-signature.txt")" --data-binary @"$QA_WORK/artifacts/telemetry-payload.json"
+
+    curl -sS -o "$QA_WORK/artifacts/telemetry-replay.json" -w ''%{http_code}\n'' http://127.0.0.1:3099/v1/telemetry -H ''Content-Type: application/json'' -H "x-epoch-signature: $(cat "$QA_WORK/artifacts/telemetry-signature.txt")" --data-binary @"$QA_WORK/artifacts/telemetry-payload.json"
+
+    curl -sS -o "$QA_WORK/artifacts/telemetry-badsig.json" -w ''%{http_code}\n'' http://127.0.0.1:3099/v1/telemetry -H ''Content-Type: application/json'' -H "x-epoch-signature: 0000000000000000000000000000000000000000000000000000000000000000" --data-binary @"$QA_WORK/artifacts/telemetry-payload.json"
+
+    curl -sS -o "$QA_WORK/artifacts/telemetry-reject.json" -w ''%{http_code}\n'' http://127.0.0.1:3099/v1/telemetry -H ''Content-Type: application/json'' --data ''{}'''
+  expected: 'Signed synthetic v2 payload (2 records; HMAC key = the payload''s own installation_id, so integrity-only and
+    no secret): HTTP 200 {ok:true, accepted:0, deduplicated:0, quarantined:2}. Identical replay: HTTP 200 {accepted:0,
+    deduplicated:2, quarantined:0} and the quarantine file does not grow. Tampered signature: HTTP 401 invalid signature.
+    Unsigned {}: HTTP 400 unsupported schema_version. Nothing merges into calibration: data-http/telemetry-quarantine.jsonl
+    gains exactly 2 lines from the first post and telemetry-records.jsonl (the merge store) is never created. Loopback
+    only, synthetic records only, no consent simulated.'
   sources:
   - file: src/entries/http.ts
     line: 828
     quote: app.post("/v1/telemetry", async (c) => {
-  status: BLOCKED_positive_signed_payload_fixture_required
+  - file: src/lib/telemetry-receiver.ts
+    line: 537
+    quote: 'const expected = createHmac("sha256", installationId).update(rawBody).digest("hex");'
+  - file: src/lib/telemetry-receiver.ts
+    line: 539
+    quote: 'return rejection("invalid signature", 401);'
+  - file: src/lib/telemetry-receiver.ts
+    line: 599
+    quote: const accepted = 0;
+  - file: src/lib/telemetry-receiver.ts
+    line: 645
+    quote: quarantined += 1;
 negative_cases:
 - id: cli-invalid-number
   surface: cli
@@ -1728,10 +1847,19 @@ web_ui:
     line: 572
     quote: '@media (prefers-reduced-motion: reduce) {'
 open_questions:
-- Provide isolated curated fixtures for self-improvement, nonempty auto-actuals/window fallback, git-history joins
-  and signed telemetry admission; the discovery/empty paths do not cover their positive flows.
-- Confirm consent for a synthetic loopback-only telemetry enable/submit test; no production consent or human values
-  will be fabricated.
+- 'Consent decision (owner Product, decide by 2026-12-07): may an unattended catalog run execute the positive telemetry
+  enable/submit fixture against a loopback-only receiver with synthetic records in an isolated data dir? Until it is
+  recorded, telemetry-enable and telemetry-submit stay BLOCKED on their positive halves; no production consent or human
+  values are fabricated.'
+- 'Product-decided follow-up: GET /v1/tools should carry inputSchema per tool for parity with MCP tools/list (separate
+  reviewed PR under the Epoch root). Until it lands, http-v1-tools asserts the contract at the tested SHA (name and
+  description only; schemas in /openapi.json); re-tighten when it lands.'
+- 'Product gap recorded for Product (not fixed by this catalog): share-data on a PERT-only ledger needs
+  --default-complexity; without it the documented command exits 1 "No exportable records found" even when actuals exist,
+  and the message blames missing actuals rather than missing complexity. The fixture supplies the documented flag; the
+  docs/message fix is product work.'
+- Isolated curated fixtures still missing for nonempty auto-actuals/window fallback and git-history joins; the
+  discovery/empty paths do not cover their positive flows.
 - The checked-in epoch-public-surface.json is stale (25 tools; misses wait_bound and mine-git). Inventory is reconciled
   with the 26 current TOOL_COMMANDS entries; do not edit the product contract in this draft-only brief.
 coverage:
