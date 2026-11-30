@@ -15,7 +15,7 @@ policy:
     this draft; execute listed actions by hand.
 product: Epoch
 repository: KyaniteLabs/Epoch
-source_revision: 68404e56750b22638d7ae0a7cd77f0dbd9d9a0f3
+source_revision: ca5e8097a04347e66959d14983b44a909b2006c5
 revision_policy: Local-source provenance only; fetch/verify the actual Security merge SHA during QA and install
   that checkout.
 setup:
@@ -30,7 +30,7 @@ setup:
     Use a distinct data directory for each surface to avoid duplicate-feedback contamination.
   sources:
   - file: README.md
-    line: 752
+    line: 773
     quote: '| `EPOCH_DATA_DIR` | `~/.epoch/` | Data directory for feedback and self-improvement |'
 - id: install
   surface: install
@@ -40,7 +40,7 @@ setup:
   expected: Exit 0; dist/index.js built from the merge SHA; Node >=22 and pnpm version match package metadata.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -52,7 +52,7 @@ setup:
     an existing listener. Capture/terminate only this test PID after QA.
   sources:
   - file: README.md
-    line: 669
+    line: 689
     quote: epoch serve --port 3099
 feedback_fixture_protocol:
   cli_prepare: 'node dist/index.js pert-estimate --optimistic 2 --most-likely 4 --pessimistic 12 --unit hours >
@@ -71,7 +71,7 @@ feedback_fixture_protocol:
     literal placeholders or synthetic ids.
   source:
     file: src/dispatcher/tool-registry.ts
-    line: 1211
+    line: 1271
     quote: 'synthetic_id: `Estimate ID "${p.estimate_id}" looks like test/synthetic data (reserved prefix), so it
       cannot receive actuals. Use the feedbackRef returned by a fresh estimation-tool call.`,'
 paths:
@@ -82,7 +82,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js get-current-time --timezone America/Los_Angeles
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/get_current_time -H ''Content-Type:
       application/json'' --data ''{"timezone":"America/Los_Angeles"}'''
   mcp_request:
@@ -98,7 +98,7 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 125
+    line: 139
     quote: '**`get_current_time`** -- Current wall-clock time in any IANA timezone'
   - file: src/entries/cli-tool-commands.ts
     line: 41
@@ -110,7 +110,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js convert-timezone --timestamp 2026-05-01T12:00:00Z --target-tz Asia/Tokyo
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/convert_timezone -H ''Content-Type:
       application/json'' --data ''{"timestamp":"2026-05-01T12:00:00Z","target_tz":"Asia/Tokyo"}'''
   mcp_request:
@@ -126,7 +126,7 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 137
+    line: 151
     quote: '**`convert_timezone`** -- Convert a timestamp between IANA timezones'
   - file: src/entries/cli-tool-commands.ts
     line: 49
@@ -138,7 +138,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js parse-duration --duration 2h30m
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/parse_duration -H ''Content-Type: application/json''
       --data ''{"duration_string":"2h30m"}'''
   mcp_request:
@@ -154,7 +154,7 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 149
+    line: 163
     quote: '**`parse_duration`** -- Parse human-readable duration strings'
   - file: src/entries/cli-tool-commands.ts
     line: 58
@@ -166,7 +166,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js time-math --operation add_days --date 2026-05-01 --days 7
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/time_math -H ''Content-Type: application/json''
       --data ''{"operation":"add_days","operands":{"start_date":"2026-05-01","days":7}}'''
   mcp_request:
@@ -184,7 +184,7 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 160
+    line: 174
     quote: '**`time_math`** -- Date arithmetic operations'
   - file: src/entries/cli-tool-commands.ts
     line: 66
@@ -196,7 +196,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js add-business-days --start-date 2026-05-01 --days 5 --country US
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/add_business_days -H ''Content-Type:
       application/json'' --data ''{"start_date":"2026-05-01","days":5,"country":"US"}'''
   mcp_request:
@@ -214,7 +214,7 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 171
+    line: 185
     quote: '**`add_business_days`** -- Add N business days with holiday awareness (US, UK, FR, DE, JP)'
   - file: src/entries/cli-tool-commands.ts
     line: 83
@@ -226,7 +226,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js count-business-days --start-date 2026-05-01 --end-date 2026-05-15 --country US
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/count_business_days -H ''Content-Type:
       application/json'' --data ''{"start_date":"2026-05-01","end_date":"2026-05-15","country":"US"}'''
   mcp_request:
@@ -244,7 +244,7 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 185
+    line: 199
     quote: '**`count_business_days`** -- Count business days between two dates'
   - file: src/entries/cli-tool-commands.ts
     line: 93
@@ -256,7 +256,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js pert-estimate --optimistic 2 --most-likely 4 --pessimistic 12 --unit hours
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/pert_estimate -H ''Content-Type: application/json''
       --data ''{"optimistic":2,"most_likely":4,"pessimistic":12,"unit":"hours"}'''
   mcp_request:
@@ -275,7 +275,7 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 203
+    line: 217
     quote: '**`pert_estimate`** -- PERT three-point estimation with confidence intervals and urgency scoring'
   - file: src/entries/cli-tool-commands.ts
     line: 103
@@ -287,7 +287,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js cocomo-estimate --kloc 15
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/cocomo_estimate -H ''Content-Type: application/json''
       --data ''{"kloc":15}'''
   mcp_request:
@@ -303,7 +303,7 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 235
+    line: 249
     quote: '**`cocomo_estimate`** -- COCOMO II software sizing with LLM-adapted cost drivers'
   - file: src/entries/cli-tool-commands.ts
     line: 114
@@ -316,7 +316,7 @@ paths:
   commands:
     cli: node dist/index.js sprint-forecast --backlog-points 100 --velocity-history 20,25,22,23 --sprint-length-days
       14 --hours-per-sprint 80
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/sprint_forecast -H ''Content-Type: application/json''
       --data ''{"backlog_points":100,"velocity_history":[20,25,22,23],"sprint_length_days":14,"hours_per_sprint":80}'''
   mcp_request:
@@ -339,7 +339,7 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 264
+    line: 278
     quote: '**`sprint_forecast`** -- Sprint velocity forecasting from historical data'
   - file: src/entries/cli-tool-commands.ts
     line: 127
@@ -351,7 +351,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js critical-path --tasks '[{"name":"A","duration":5,"predecessors":[]},{"name":"B","duration":3,"predecessors":["A"]},{"name":"C","duration":4,"predecessors":["A"]}]'
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/critical_path -H ''Content-Type: application/json''
       --data ''{"tasks":[{"name":"A","duration":5,"predecessors":[]},{"name":"B","duration":3,"predecessors":["A"]},{"name":"C","duration":4,"predecessors":["A"]}]}'''
   mcp_request:
@@ -378,7 +378,7 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 286
+    line: 300
     quote: '**`critical_path`** -- Critical Path Method with merge-bias adjustment for parallel tasks'
   - file: src/entries/cli-tool-commands.ts
     line: 138
@@ -391,7 +391,7 @@ paths:
   commands:
     cli: node dist/index.js monte-carlo-schedule --tasks '[{"name":"A","optimistic":2,"most_likely":4,"pessimistic":8}]'
       --iterations 100
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/monte_carlo_schedule -H ''Content-Type:
       application/json'' --data ''{"tasks":[{"name":"A","optimistic":2,"most_likely":4,"pessimistic":8}],"iterations":100}'''
   mcp_request:
@@ -412,7 +412,7 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 304
+    line: 318
     quote: '**`monte_carlo_schedule`** -- Monte Carlo simulation with seeded PRNG for deterministic, reproducible
       results'
   - file: src/entries/cli-tool-commands.ts
@@ -425,7 +425,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js reference-class-estimate --task-type feature --complexity 3
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/reference_class_estimate -H ''Content-Type:
       application/json'' --data ''{"task_type":"feature","complexity":3}'''
   mcp_request:
@@ -442,10 +442,10 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 331
+    line: 347
     quote: '**`reference_class_estimate`** -- Reference class forecasting with planning fallacy correction'
   - file: src/entries/cli-tool-commands.ts
-    line: 155
+    line: 158
     quote: 'name: "reference-class-estimate",'
 - id: calibrate_estimates
   surfaces:
@@ -454,7 +454,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js calibrate-estimates --team-id qa-fixture
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/calibrate_estimates -H ''Content-Type:
       application/json'' --data ''{"team_id":"qa-fixture"}'''
   mcp_request:
@@ -470,11 +470,11 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 387
+    line: 403
     quote: '**`calibrate_estimates`** -- Team-specific accuracy calibration from historical estimated vs actual
       data'
   - file: src/entries/cli-tool-commands.ts
-    line: 167
+    line: 170
     quote: 'name: "calibrate-estimates",'
 - id: wait_bound
   surfaces:
@@ -484,7 +484,7 @@ paths:
   commands:
     cli: node dist/index.js wait-bound --clock-class fleet --cycle-seconds 40 --cycles-k 2 --from-timestamp 2026-11-01T12:00:00-08:00
       --time-zone America/Los_Angeles
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/wait_bound -H ''Content-Type: application/json''
       --data ''{"clock_class":"fleet","cycle_seconds":40,"cycles_k":2,"from_timestamp":"2026-11-01T12:00:00-08:00","time_zone":"America/Los_Angeles"}'''
   mcp_request:
@@ -504,10 +504,10 @@ paths:
   substitutions: None.
   sources:
   - file: docs/llms.txt
-    line: 151
+    line: 152
     quote: '#### wait_bound'
   - file: src/entries/cli-tool-commands.ts
-    line: 176
+    line: 179
     quote: 'name: "wait-bound",'
 - id: token_time_bridge
   surfaces:
@@ -516,7 +516,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js token-time-bridge --tokens 50000 --model claude-sonnet-4-20250514
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/token_time_bridge -H ''Content-Type:
       application/json'' --data ''{"tokens":50000,"model":"claude-sonnet-4-20250514"}'''
   mcp_request:
@@ -533,10 +533,10 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 405
+    line: 421
     quote: '**`token_time_bridge`** -- Map LLM token budgets to wall-clock time for 16 model families'
   - file: src/entries/cli-tool-commands.ts
-    line: 193
+    line: 196
     quote: 'name: "token-time-bridge",'
 - id: token_cost_estimate
   surfaces:
@@ -545,7 +545,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js token-cost-estimate --tokens 50000 --model claude-sonnet-5
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/token_cost_estimate -H ''Content-Type:
       application/json'' --data ''{"tokens":50000,"model":"claude-sonnet-5"}'''
   mcp_request:
@@ -562,10 +562,10 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 429
+    line: 445
     quote: '**`token_cost_estimate`** -- Token cost estimation for LLM API calls'
   - file: src/entries/cli-tool-commands.ts
-    line: 204
+    line: 207
     quote: 'name: "token-cost-estimate",'
 - id: compare_models
   surfaces:
@@ -574,7 +574,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js compare-models --tokens 50000 --sort-by cost
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/compare_models -H ''Content-Type: application/json''
       --data ''{"tokens":50000,"sort_by":"cost"}'''
   mcp_request:
@@ -591,10 +591,10 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 447
+    line: 463
     quote: '**`compare_models`** -- Side-by-side cost and capability comparison across LLM models'
   - file: src/entries/cli-tool-commands.ts
-    line: 215
+    line: 218
     quote: 'name: "compare-models",'
 - id: accuracy_trend
   surfaces:
@@ -603,7 +603,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js accuracy-trend
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/accuracy_trend -H ''Content-Type: application/json''
       --data ''{}'''
   mcp_request:
@@ -618,10 +618,10 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 465
+    line: 481
     quote: '**`accuracy_trend`** -- Track estimation accuracy over time from recorded feedback data'
   - file: src/entries/cli-tool-commands.ts
-    line: 226
+    line: 229
     quote: 'name: "accuracy-trend",'
 - id: schedule_risk
   surfaces:
@@ -630,7 +630,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js schedule-risk --estimated-hours 40
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/schedule_risk -H ''Content-Type: application/json''
       --data ''{"estimated_hours":40}'''
   mcp_request:
@@ -646,10 +646,10 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 479
+    line: 495
     quote: '**`schedule_risk`** -- Schedule risk scoring for project timelines'
   - file: src/entries/cli-tool-commands.ts
-    line: 235
+    line: 238
     quote: 'name: "schedule-risk",'
 - id: cocomo_validate
   surfaces:
@@ -658,7 +658,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js cocomo-validate
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/cocomo_validate -H ''Content-Type: application/json''
       --data ''{}'''
   mcp_request:
@@ -673,10 +673,10 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 496
+    line: 512
     quote: '**`cocomo_validate`** -- Validate COCOMO II estimates against reference data'
   - file: src/entries/cli-tool-commands.ts
-    line: 245
+    line: 248
     quote: 'name: "cocomo-validate",'
 - id: record_actual
   surfaces:
@@ -685,7 +685,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js record-actual --estimate-id "$ESTIMATE_ID" --actual-hours 5
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/record_actual -H ''Content-Type: application/json''
       --data "$(python3 -c ''import json,os; print(json.dumps({"estimate_id":os.environ["ESTIMATE_ID"],"actual_hours":5}))'')"'
   mcp_request:
@@ -703,10 +703,10 @@ paths:
     shell command expands it safely as JSON. Resolve the variable in the MCP request before sending.
   sources:
   - file: docs/llms.txt
-    line: 204
+    line: 205
     quote: '#### record_actual'
   - file: src/entries/cli-tool-commands.ts
-    line: 253
+    line: 256
     quote: 'name: "record-actual",'
 - id: get_pending_estimates
   surfaces:
@@ -715,7 +715,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js get-pending-estimates --limit 5
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/get_pending_estimates -H ''Content-Type:
       application/json'' --data ''{"limit":5}'''
   mcp_request:
@@ -731,10 +731,10 @@ paths:
   substitutions: None.
   sources:
   - file: docs/llms.txt
-    line: 210
+    line: 211
     quote: '#### get_pending_estimates'
   - file: src/entries/cli-tool-commands.ts
-    line: 263
+    line: 266
     quote: 'name: "get-pending-estimates",'
 - id: batch_record_actuals
   surfaces:
@@ -743,7 +743,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js batch-record-actuals --entries "$(python3 -c 'import json,os; print(json.dumps([{"estimate_id":os.environ["BATCH_ESTIMATE_ID"],"actual_hours":5}]))')"
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/batch_record_actuals -H ''Content-Type:
       application/json'' --data "$(python3 -c ''import json,os; print(json.dumps({"entries":[{"estimate_id":os.environ["BATCH_ESTIMATE_ID"],"actual_hours":5}]}))'')"'
   mcp_request:
@@ -762,10 +762,10 @@ paths:
     shell command expands it safely as JSON. Resolve the variable in the MCP request before sending.
   sources:
   - file: docs/llms.txt
-    line: 214
+    line: 215
     quote: '#### batch_record_actuals'
   - file: src/entries/cli-tool-commands.ts
-    line: 271
+    line: 274
     quote: 'name: "batch-record-actuals",'
 - id: feedback_health
   surfaces:
@@ -774,7 +774,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js feedback-health
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/feedback_health -H ''Content-Type: application/json''
       --data ''{}'''
   mcp_request:
@@ -789,10 +789,10 @@ paths:
   substitutions: None.
   sources:
   - file: docs/llms.txt
-    line: 218
+    line: 219
     quote: '#### feedback_health'
   - file: src/entries/cli-tool-commands.ts
-    line: 279
+    line: 282
     quote: 'name: "feedback-health",'
 - id: cocomo_ground_truth
   surfaces:
@@ -801,7 +801,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js cocomo-ground-truth
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/cocomo_ground_truth -H ''Content-Type:
       application/json'' --data ''{}'''
   mcp_request:
@@ -816,12 +816,12 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 513
+    line: 529
     quote: '**`cocomo_ground_truth`** -- Benchmark all COCOMO variants (Basic, COCOMO II nominal, AI 12x speedup,
       AI + developer-profile gradients) against the same real historical projects, with per-dataset and per-type
       breakdowns'
   - file: src/entries/cli-tool-commands.ts
-    line: 286
+    line: 289
     quote: 'name: "cocomo-ground-truth",'
 - id: estimate_from_context
   surfaces:
@@ -830,7 +830,7 @@ paths:
   - http
   commands:
     cli: node dist/index.js estimate-from-context --context 'Add OAuth2 login support to an API'
-    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    mcp_launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
     http: 'curl --fail-with-body -sS -X POST http://127.0.0.1:3099/v1/tools/estimate_from_context -H ''Content-Type:
       application/json'' --data ''{"context":"Add OAuth2 login support to an API"}'''
   mcp_request:
@@ -846,11 +846,11 @@ paths:
   substitutions: None.
   sources:
   - file: README.md
-    line: 358
+    line: 374
     quote: '**`estimate_from_context`** -- Classify a free-text task description and delegate to reference class
       estimation'
   - file: src/entries/cli-tool-commands.ts
-    line: 294
+    line: 297
     quote: 'name: "estimate-from-context",'
 - id: brand-render
   surface: asset
@@ -879,15 +879,66 @@ mcp_session:
     id: 2
     method: tools/list
     params: {}
-  expected: Successful handshake, exactly the 26 canonical names with input schemas; invoke every semantic path
-    through tools/call.
+  surface_cases:
+  - id: default-core
+    launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp" EPOCH_TELEMETRY=0 node dist/index.js
+    inventory: Exactly the six CORE_MCP_TOOLS names from src/dispatcher/mcp-adapter.ts, each with an input schema --
+      get_current_time, parse_duration, time_math, pert_estimate, monte_carlo_schedule, record_actual.
+    refusals:
+    - jsonrpc: '2.0'
+      id: 4
+      method: tools/call
+      params:
+        name: convert_timezone
+        arguments:
+          timestamp: '2026-05-01T12:00:00Z'
+          target_tz: Asia/Tokyo
+      expected_error: 'MCP error -32602: Tool convert_timezone not found'
+    - jsonrpc: '2.0'
+      id: 5
+      method: tools/call
+      params:
+        name: estimate_from_context
+        arguments:
+          context: Add OAuth2 login support to an API
+      expected_error: 'MCP error -32602: Tool estimate_from_context not found'
+    expected: Handshake succeeds; tools/list returns exactly the six core names with input schemas; each non-core
+      tools/call above is refused with the server's "Tool not found" error instead of executing. Observed transport
+      shape at ca5e8097 - the refusal arrives as a JSON-RPC result with isError true and the text "MCP error -32602"
+      plus "Tool <name> not found" (code -32602 inside the message), not as a JSON-RPC error object.
+  - id: all
+    launch: EPOCH_DATA_DIR="$QA_WORK/data-mcp-all" EPOCH_TELEMETRY=0 EPOCH_TOOLS=all node dist/index.js
+    inventory: Exactly the 26 CANONICAL_TOOL_NAMES from src/lib/tool-aliases.ts, each with an input schema --
+      get_current_time, convert_timezone, parse_duration, wait_bound, time_math, add_business_days,
+      count_business_days, pert_estimate, cocomo_estimate, sprint_forecast, critical_path,
+      monte_carlo_schedule, reference_class_estimate, calibrate_estimates, token_time_bridge,
+      token_cost_estimate, compare_models, accuracy_trend, schedule_risk, cocomo_validate,
+      cocomo_ground_truth, record_actual, get_pending_estimates, batch_record_actuals, feedback_health,
+      estimate_from_context.
+    expected: Handshake succeeds; tools/list returns exactly those 26 names with input schemas; every
+      paths[].mcp_request is invoked through tools/call on this same launch (fresh fixtures per
+      feedback_fixture_protocol), and no call is skipped, relaxed or dropped because the default surface is narrower.
+  expected: Two isolated sessions, one per MCP surface, each on its own EPOCH_DATA_DIR. The default session
+    (EPOCH_TOOLS unset) must show exactly the six core names plus the recorded non-core refusals; the EPOCH_TOOLS=all
+    session must show exactly the 26 canonical names plus every semantic path invoked through tools/call. Compare
+    tools/list to the source registries above, never to a README count; a successful handshake or a 26-name README
+    sentence satisfies neither case.
   sources:
   - file: README.md
-    line: 624
+    line: 644
     quote: 'Default behavior: running `epoch` with no arguments starts the MCP stdio server.'
   - file: README.md
-    line: 616
+    line: 636
     quote: 'Epoch exposes the same 26 tools through three interfaces:'
+  - file: README.md
+    line: 772
+    quote: '| `EPOCH_TOOLS` | `core` | MCP tools to expose: `core` (pert_estimate, monte_carlo_schedule, parse_duration, time_math, get_current_time, record_actual) or `all` (all 26). The CLI and HTTP server always expose everything. Not in the published 0.8.0 runtime: it ignores this variable and serves all 26. |'
+  - file: src/dispatcher/mcp-adapter.ts
+    line: 52
+    quote: '/** Tools an agent needs for everyday estimating; the default MCP surface (EPOCH_TOOLS=core). */'
+  - file: src/lib/tool-aliases.ts
+    line: 37
+    quote: 'export const CANONICAL_TOOL_NAMES: ReadonlySet<string> = new Set(['
 cli_maintenance:
 - id: version
   surface: cli
@@ -895,7 +946,7 @@ cli_maintenance:
   expected: Version matches the merged package metadata.
   sources:
   - file: README.md
-    line: 654
+    line: 674
     quote: node dist/index.js --version
 - id: list-tools
   surface: cli
@@ -903,7 +954,7 @@ cli_maintenance:
   expected: 26 canonical tool names; compare to source list, do not trust stale contract JSON.
   sources:
   - file: README.md
-    line: 645
+    line: 665
     quote: epoch list-tools
 - id: data-where
   surface: cli
@@ -911,7 +962,7 @@ cli_maintenance:
   expected: Every path is inside the isolated EPOCH_DATA_DIR; no production home.
   sources:
   - file: README.md
-    line: 603
+    line: 619
     quote: '- **Inspect your data:** `epoch data where` and `epoch data status` show what''s stored locally.'
 - id: data-status
   surface: cli
@@ -919,7 +970,7 @@ cli_maintenance:
   expected: Counts/health/config match only the fresh fixture ledger.
   sources:
   - file: README.md
-    line: 589
+    line: 605
     quote: '`reference_class_estimate`''s correction factors are the same learned mechanism applied to a different
       tool. Track its current calibration with `epoch data status` or `feedback_health` (per-tool MAPE/MdAPE, bias,
       and trend), or generate a full calibration decision-surface report with `node scripts/build-calibration-dashboard.mjs`
@@ -930,12 +981,8 @@ cli_maintenance:
   expected: Empty unmatched session writes no actuals and reports the empty candidate set honestly.
   sources:
   - file: README.md
-    line: 567
-    quote: '**The loop can close itself.** Recording actuals is the step everyone forgets, so Epoch can do it for
-      you: `epoch auto-actuals --session <id>` records wall-clock-derived actuals for a session''s unfinished estimates
-      (agent hosts can wire it into a session-end hook). Auto-recorded actuals are sanity-bounded (0.05–12h, <10x
-      the estimate), provenance-labeled `auto_wallclock`, never overwrite a real actual, and `feedback_health` reports
-      them separately (`byProvenance`) so automated data can''t silently skew your calibration.'
+    line: 583
+    quote: '**The loop can close itself.** Recording actuals is the step everyone forgets, so Epoch can do it for you: `epoch auto-actuals --session <id>` records wall-clock-derived actuals for a session''s unfinished estimates (agent hosts can wire it into a session-end hook). Auto-recorded actuals are sanity-bounded (0.05–12h, and within 10x of the estimate in either direction, so a run far faster than its estimate is rejected too), provenance-labeled `auto_wallclock`, never overwrite a real actual, and `feedback_health` reports them separately (`byProvenance`) so automated data can''t silently skew your calibration.'
 - id: mine-git
   surface: cli
   command: node dist/index.js mine-git --repo "$QA_WORK/checkout" --since 2026-11-01 --dry-run
@@ -943,7 +990,7 @@ cli_maintenance:
     where anchors exist.
   sources:
   - file: README.md
-    line: 571
+    line: 587
     quote: '**Your git history is another actuals source.** `epoch mine-git --repo <path> --since <date>` walks
       a local git repository — offline and read-only by construction — and joins pending estimates to closed work
       (merged PRs and plain merges) via the identity keys planning flows already stamp: `task_label`, `branch`,
@@ -960,7 +1007,7 @@ cli_maintenance:
   expected: Reports disabled and only fixture state.
   sources:
   - file: README.md
-    line: 770
+    line: 791
     quote: 'epoch telemetry status     # Show current settings'
 - id: telemetry-preview
   surface: cli
@@ -977,7 +1024,7 @@ cli_maintenance:
   expected: Exports only isolated anonymized records; inspect artifact for forbidden free text.
   sources:
   - file: README.md
-    line: 774
+    line: 795
     quote: 'epoch telemetry export     # Export all local data as anonymized JSON'
 - id: telemetry-disable
   surface: cli
@@ -985,7 +1032,7 @@ cli_maintenance:
   expected: Telemetry remains disabled in isolated config.
   sources:
   - file: README.md
-    line: 773
+    line: 794
     quote: 'epoch telemetry disable    # Opt out'
 - id: share-data
   surface: cli
@@ -993,7 +1040,7 @@ cli_maintenance:
   expected: Local export validates schema and strips identifiers; no PR or external submission.
   sources:
   - file: README.md
-    line: 797
+    line: 818
     quote: epoch share-data --description "Anonymized Epoch usage export" --validate
 cli_inventory:
 - name: get-current-time
@@ -1002,7 +1049,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1013,7 +1060,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1024,7 +1071,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1035,7 +1082,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1046,7 +1093,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1057,7 +1104,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1068,7 +1115,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1079,7 +1126,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1090,7 +1137,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1101,7 +1148,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1112,7 +1159,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1123,7 +1170,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1134,7 +1181,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1145,7 +1192,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1156,7 +1203,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1167,7 +1214,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1178,7 +1225,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1189,7 +1236,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1200,7 +1247,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1211,7 +1258,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1222,7 +1269,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1233,7 +1280,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1244,7 +1291,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1255,7 +1302,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1266,7 +1313,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1277,7 +1324,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1288,7 +1335,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1299,7 +1346,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1310,7 +1357,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1321,7 +1368,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1332,7 +1379,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1343,7 +1390,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1354,7 +1401,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1365,7 +1412,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1376,7 +1423,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1387,7 +1434,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1398,7 +1445,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1409,7 +1456,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1420,7 +1467,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1431,7 +1478,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1442,7 +1489,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1453,7 +1500,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1464,7 +1511,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1475,7 +1522,7 @@ cli_inventory:
   expected: Help identifies options and exits successfully; real operator execution remains required.
   sources:
   - file: README.md
-    line: 651
+    line: 671
     quote: 'From a source checkout, after `pnpm install` and `pnpm run build`, the same CLI is `dist/index.js`.
       CI runs this block on every change, and each `# expect:` line must appear in the output, so these examples
       cannot drift from the code:'
@@ -1488,7 +1535,7 @@ restricted_paths:
     isolated fixture decision.
   sources:
   - file: README.md
-    line: 765
+    line: 786
     quote: '**Agent-operator consent model:** there is deliberately no MCP tool that enables telemetry -- an agent
       must not be able to self-consent on a human''s behalf. Humans opt in interactively with `epoch telemetry enable`.
       Agent/headless operators opt in out-of-band by setting `EPOCH_TELEMETRY=1` in the server''s environment before
@@ -1520,7 +1567,7 @@ restricted_paths:
     execute printed shell commands.
   sources:
   - file: src/entries/cli.ts
-    line: 702
+    line: 747
     quote: .command("delete-data")
   status: discovery_only
 - id: self-improve
@@ -1530,7 +1577,7 @@ restricted_paths:
     with before/after assertions rather than a fabricated improvement.
   sources:
   - file: src/entries/cli.ts
-    line: 362
+    line: 407
     quote: .command("self-improve")
   status: BLOCKED_calibration_population_fixture_required
 http_routes:
@@ -1540,7 +1587,7 @@ http_routes:
   expected: HTTP 200; status=ok, version matches merge, tools=26, numeric uptime.
   sources:
   - file: README.md
-    line: 712
+    line: 732
     quote: '| `GET /health` | Service health and version |'
 - id: http-v1-tools
   surface: http
@@ -1556,7 +1603,7 @@ http_routes:
   expected: HTTP 200; Manifest points at the test deployment schema/API.
   sources:
   - file: README.md
-    line: 709
+    line: 729
     quote: '| `GET /.well-known/ai-plugin.json` | OpenAI plugin manifest |'
 - id: http-llms.txt
   surface: http
@@ -1564,7 +1611,7 @@ http_routes:
   expected: HTTP 200; Nonempty Epoch documentation with the current surface.
   sources:
   - file: README.md
-    line: 710
+    line: 730
     quote: '| `GET /llms.txt` | LLM-consumable documentation |'
 - id: http-openapi.json
   surface: http
@@ -1572,7 +1619,7 @@ http_routes:
   expected: HTTP 200; Parseable OpenAPI 3.1 spec with expected tool/feedback routes.
   sources:
   - file: README.md
-    line: 711
+    line: 731
     quote: '| `GET /openapi.json` | OpenAPI 3.1 specification |'
 - id: http-v1-feedback-pending?limit=5
   surface: http
@@ -1588,7 +1635,7 @@ http_routes:
   expected: HTTP 200; Health population matches the fixture and is distinguished from tool intervalCoverage semantics.
   sources:
   - file: README.md
-    line: 693
+    line: 713
     quote: '| `GET /v1/feedback/health` | The feedback health report. | `feedback_health`: the same report **plus
       `intervalCoverage`** (P80 prediction-interval calibration). |'
 - id: http-record-actual
@@ -1599,7 +1646,7 @@ http_routes:
     400. Use a fresh HTTP estimate so the tool case has not already recorded it.'
   sources:
   - file: README.md
-    line: 690
+    line: 710
     quote: '| `POST /v1/feedback/record-actual` | `{estimate_id, actual_hours, notes?}`. Success is `{estimateId,
       actualHours, recorded, flagged?, flagHint?}` (camelCase). Status: 400 for bad input or a caller-fixable rejection
       (`below_threshold`, `synthetic_id`, `unknown_tool`, a failed auto or git sanity gate); **409** for a duplicate;
@@ -1613,7 +1660,7 @@ http_routes:
     tools batch validation. Body is the source-verified {entries:[...]} object, not a top-level array.
   sources:
   - file: README.md
-    line: 692
+    line: 712
     quote: '| `POST /v1/feedback/batch-record-actuals` | 1–500 entries. **Partial success:** valid entries are recorded,
       and each invalid one is reported in `errors` by index. If none succeed, 422, or 500 when the cause is storage.
       | `batch_record_actuals`: Zod validates every entry first, so **one invalid entry rejects the whole batch**
@@ -1669,7 +1716,7 @@ web_ui:
     and reduced-motion screenshots. This is static marketing navigation, not a live estimator UI.
   sources:
   - file: site/index.html
-    line: 602
+    line: 637
     quote: <a href="#quickstart" class="nav-link text-muted">Quick Start</a>
   browser_actions:
   - new_tab("http://127.0.0.1:3101/")
@@ -1678,7 +1725,7 @@ web_ui:
   - capture_screenshot()
   sources_extra:
   - file: site/index.html
-    line: 545
+    line: 572
     quote: '@media (prefers-reduced-motion: reduce) {'
 open_questions:
 - Provide isolated curated fixtures for self-improvement, nonempty auto-actuals/window fallback, git-history joins
@@ -1716,5 +1763,5 @@ clone_and_pin:
     branch cannot be verified. Verify PR merged state and Security merge receipt separately.
   source:
     file: README.md
-    line: 717
+    line: 737
     quote: git clone https://github.com/KyaniteLabs/Epoch.git
