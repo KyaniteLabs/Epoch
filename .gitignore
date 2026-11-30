@@ -1,3 +1,5 @@
+# Lean build output
+lean/.lake/
 node_modules/
 dist/
 dist-bin/

@@ -1,0 +1,9 @@
+name = "epochlean"
+defaultTargets = ["EpochLean", "epochgrid"]
+
+[[lean_lib]]
+name = "EpochLean"
+
+[[lean_exe]]
+name = "epochgrid"
+root = "Main"
