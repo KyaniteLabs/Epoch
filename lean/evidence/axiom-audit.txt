@@ -1,0 +1,164 @@
+audited module EpochLean: 118 constants
+audited module Main: 44 constants
+'main' depends on axioms: [propext, Classical.choice, Quot.sound]
+'EpochGrid.Point' does not depend on any axioms
+'EpochGrid.evaluate' depends on axioms: [propext]
+'EpochGrid.factor' does not depend on any axioms
+'EpochGrid.parsePoint' depends on axioms: [propext, Classical.choice, Quot.sound]
+'EpochGrid.percentile' does not depend on any axioms
+'EpochGrid.risk' does not depend on any axioms
+'EpochLean.RiskLevel' does not depend on any axioms
+'EpochLean.ceil100' does not depend on any axioms
+'EpochLean.ceil100_le_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+'EpochLean.ceil100_mono' depends on axioms: [propext, Quot.sound]
+'EpochLean.factorHundredths' does not depend on any axioms
+'EpochLean.factorHundredths_bounds' depends on axioms: [propext, Classical.choice, Quot.sound]
+'EpochLean.groupHasFactor' does not depend on any axioms
+'EpochLean.groupHasFactor_iff' depends on axioms: [propext]
+'EpochLean.instDecidableEqRiskLevel' does not depend on any axioms
+'EpochLean.instReprRiskLevel' does not depend on any axioms
+'EpochLean.le_ceil100_iff' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex' does not depend on any axioms
+'EpochLean.percentileIndex_bounds' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_even_median' depends on axioms: [propext, Classical.choice, Quot.sound]
+'EpochLean.percentileIndex_mono' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_nonneg' does not depend on any axioms
+'EpochLean.percentileIndex_one' depends on axioms: [propext, Classical.choice, Quot.sound]
+'EpochLean.percentileIndex_zero' depends on axioms: [propext, Classical.choice, Quot.sound]
+'EpochLean.pertEstimate_mostLikely_positive' depends on axioms: [propext, Quot.sound]
+'EpochLean.pertExpectedNumerator' does not depend on any axioms
+'EpochLean.pertExpectedRational' does not depend on any axioms
+'EpochLean.pertRiskLevel' does not depend on any axioms
+'EpochLean.pertRiskLevel_mono' depends on axioms: [propext, Classical.choice, Quot.sound]
+'EpochLean.pertRiskLevel_rank' depends on axioms: [propext]
+'EpochLean.pertRiskLevel_spread_one' depends on axioms: [propext, Quot.sound]
+'EpochLean.pertRiskLevel_spread_two' depends on axioms: [propext, Quot.sound]
+'EpochLean.pertRiskLevel_zero_mostLikely' depends on axioms: [propext, Classical.choice, Quot.sound]
+'EpochLean.pert_expected_between' depends on axioms: [propext, Quot.sound]
+'EpochLean.riskRank' does not depend on any axioms
+'EpochLean.riskRank_bounds' depends on axioms: [propext, Classical.choice, Quot.sound]
+'EpochLean.riskRank_eq_high' depends on axioms: [propext, Quot.sound]
+'EpochLean.riskRank_ge_medium' depends on axioms: [propext, Classical.choice, Quot.sound]
+'EpochLean.riskRank_mono' depends on axioms: [propext, Classical.choice, Quot.sound]
+'main.match_1' does not depend on any axioms
+'main.match_3' does not depend on any axioms
+'EpochGrid.Point._sizeOf_1' does not depend on any axioms
+'EpochGrid.Point._sizeOf_inst' does not depend on any axioms
+'EpochGrid.Point.casesOn' does not depend on any axioms
+'EpochGrid.Point.ctorElim' does not depend on any axioms
+'EpochGrid.Point.ctorElimType' does not depend on any axioms
+'EpochGrid.Point.ctorIdx' does not depend on any axioms
+'EpochGrid.Point.factor' does not depend on any axioms
+'EpochGrid.Point.noConfusion' does not depend on any axioms
+'EpochGrid.Point.noConfusionType' does not depend on any axioms
+'EpochGrid.Point.percentile' does not depend on any axioms
+'EpochGrid.Point.rec' does not depend on any axioms
+'EpochGrid.Point.recOn' does not depend on any axioms
+'EpochGrid.Point.risk' does not depend on any axioms
+'EpochGrid.evaluate.match_1' does not depend on any axioms
+'EpochGrid.parsePoint._sparseCasesOn_1' depends on axioms: [propext]
+'EpochGrid.parsePoint._sparseCasesOn_2' depends on axioms: [propext]
+'EpochGrid.parsePoint.match_1' depends on axioms: [propext]
+'EpochGrid.parsePoint.toInt' depends on axioms: [propext, Classical.choice, Quot.sound]
+'EpochGrid.risk.match_1' does not depend on any axioms
+'EpochLean.RiskLevel._sizeOf_1' does not depend on any axioms
+'EpochLean.RiskLevel._sizeOf_inst' does not depend on any axioms
+'EpochLean.RiskLevel.casesOn' does not depend on any axioms
+'EpochLean.RiskLevel.ctorElim' does not depend on any axioms
+'EpochLean.RiskLevel.ctorElimType' does not depend on any axioms
+'EpochLean.RiskLevel.ctorIdx' does not depend on any axioms
+'EpochLean.RiskLevel.high' does not depend on any axioms
+'EpochLean.RiskLevel.low' does not depend on any axioms
+'EpochLean.RiskLevel.medium' does not depend on any axioms
+'EpochLean.RiskLevel.noConfusion' does not depend on any axioms
+'EpochLean.RiskLevel.noConfusionType' does not depend on any axioms
+'EpochLean.RiskLevel.ofNat' does not depend on any axioms
+'EpochLean.RiskLevel.ofNat_ctorIdx' does not depend on any axioms
+'EpochLean.RiskLevel.rank' does not depend on any axioms
+'EpochLean.RiskLevel.rec' does not depend on any axioms
+'EpochLean.RiskLevel.recOn' does not depend on any axioms
+'EpochLean.ceil100_le_iff._proof_1_1' depends on axioms: [propext, Classical.choice, Quot.sound]
+'EpochLean.ceil100_le_iff._proof_1_2' depends on axioms: [propext, Quot.sound]
+'EpochLean.ceil100_le_iff._proof_1_3' depends on axioms: [propext, Quot.sound]
+'EpochLean.ceil100_le_iff._proof_1_4' depends on axioms: [propext, Quot.sound]
+'EpochLean.ceil100_mono._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.factorHundredths.eq_1' does not depend on any axioms
+'EpochLean.factorHundredths_bounds._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.factorHundredths_bounds._proof_1_3' depends on axioms: [propext, Quot.sound]
+'EpochLean.factorHundredths_bounds._proof_1_4' depends on axioms: [propext, Quot.sound]
+'EpochLean.factorHundredths_bounds._proof_1_5' depends on axioms: [propext, Quot.sound]
+'EpochLean.factorHundredths_bounds._proof_1_6' depends on axioms: [propext, Quot.sound]
+'EpochLean.factorHundredths_bounds._proof_1_7' depends on axioms: [propext, Quot.sound]
+'EpochLean.groupHasFactor.eq_1' does not depend on any axioms
+'EpochLean.instDecidableEqRiskLevel._proof_1' does not depend on any axioms
+'EpochLean.instDecidableEqRiskLevel._proof_2' does not depend on any axioms
+'EpochLean.instReprRiskLevel.repr' does not depend on any axioms
+'EpochLean.le_ceil100_iff._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex.eq_1' does not depend on any axioms
+'EpochLean.percentileIndex_bounds._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_even_median._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_even_median._proof_1_2' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_even_median._proof_1_3' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_even_median._proof_1_5' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_mono._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_mono._proof_1_3' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_one._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_one._proof_1_2' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_one._proof_1_3' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_one._proof_1_5' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_zero._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_zero._proof_1_2' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_zero._proof_1_3' depends on axioms: [propext, Quot.sound]
+'EpochLean.percentileIndex_zero._proof_1_5' depends on axioms: [propext, Quot.sound]
+'EpochLean.pertEstimate_mostLikely_positive._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.pertExpectedNumerator.eq_1' does not depend on any axioms
+'EpochLean.pertRiskLevel.eq_1' does not depend on any axioms
+'EpochLean.pertRiskLevel_mono._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.pertRiskLevel_mono._proof_1_2' depends on axioms: [propext, Quot.sound]
+'EpochLean.pertRiskLevel_spread_one._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.pertRiskLevel_spread_one._proof_1_2' depends on axioms: [propext, Quot.sound]
+'EpochLean.pertRiskLevel_spread_one._proof_1_3' depends on axioms: [propext, Quot.sound]
+'EpochLean.pertRiskLevel_spread_one._proof_1_4' depends on axioms: [propext, Quot.sound]
+'EpochLean.pertRiskLevel_spread_two._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.pertRiskLevel_spread_two._proof_1_2' depends on axioms: [propext, Quot.sound]
+'EpochLean.pertRiskLevel_spread_two._proof_1_3' depends on axioms: [propext, Quot.sound]
+'EpochLean.pert_expected_between._proof_1_2' depends on axioms: [propext, Quot.sound]
+'EpochLean.pert_expected_between._proof_1_3' depends on axioms: [propext, Quot.sound]
+'EpochLean.riskRank.eq_1' does not depend on any axioms
+'EpochLean.riskRank_eq_high._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.riskRank_eq_high._proof_1_2' depends on axioms: [propext, Quot.sound]
+'EpochLean.riskRank_eq_high._proof_1_3' depends on axioms: [propext, Quot.sound]
+'EpochLean.riskRank_ge_medium._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.riskRank_ge_medium._proof_1_2' depends on axioms: [propext, Quot.sound]
+'EpochLean.riskRank_mono._proof_1_1' depends on axioms: [propext, Quot.sound]
+'EpochLean.riskRank_mono._proof_1_3' depends on axioms: [propext, Quot.sound]
+'EpochLean.riskRank_mono._proof_1_4' depends on axioms: [propext, Quot.sound]
+'EpochLean.riskRank_mono._proof_1_5' depends on axioms: [propext, Quot.sound]
+'EpochLean.riskRank_mono._proof_1_6' depends on axioms: [propext, Quot.sound]
+'EpochGrid.Point.ctorIdx._impl' does not depend on any axioms
+'EpochGrid.Point.factor.elim' does not depend on any axioms
+'EpochGrid.Point.factor.inj' does not depend on any axioms
+'EpochGrid.Point.factor.injEq' depends on axioms: [propext]
+'EpochGrid.Point.factor.noConfusion' does not depend on any axioms
+'EpochGrid.Point.factor.sizeOf_spec' does not depend on any axioms
+'EpochGrid.Point.percentile.elim' does not depend on any axioms
+'EpochGrid.Point.percentile.inj' does not depend on any axioms
+'EpochGrid.Point.percentile.injEq' depends on axioms: [propext]
+'EpochGrid.Point.percentile.noConfusion' does not depend on any axioms
+'EpochGrid.Point.percentile.sizeOf_spec' does not depend on any axioms
+'EpochGrid.Point.risk.elim' does not depend on any axioms
+'EpochGrid.Point.risk.inj' does not depend on any axioms
+'EpochGrid.Point.risk.injEq' depends on axioms: [propext]
+'EpochGrid.Point.risk.noConfusion' does not depend on any axioms
+'EpochGrid.Point.risk.sizeOf_spec' does not depend on any axioms
+'EpochLean.RiskLevel.ctorIdx._impl' does not depend on any axioms
+'EpochLean.RiskLevel.high.elim' does not depend on any axioms
+'EpochLean.RiskLevel.high.sizeOf_spec' does not depend on any axioms
+'EpochLean.RiskLevel.low.elim' does not depend on any axioms
+'EpochLean.RiskLevel.low.sizeOf_spec' does not depend on any axioms
+'EpochLean.RiskLevel.medium.elim' does not depend on any axioms
+'EpochLean.RiskLevel.medium.sizeOf_spec' does not depend on any axioms
+'EpochLean.RiskLevel.rank.eq_1' does not depend on any axioms
+'EpochLean.RiskLevel.rank.eq_2' does not depend on any axioms
+'EpochLean.RiskLevel.rank.eq_3' does not depend on any axioms
+'EpochLean.instReprRiskLevel.repr.match_1' does not depend on any axioms
