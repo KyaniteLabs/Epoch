@@ -8,8 +8,8 @@ planted counterexample to cover a planted `axiom` beside `sorry` and
 `native_decide`.
 
 This file is deliberately broken. It is *not* part of the library build, and
-the axiom audit reports the planted axiom by name, so the CI job can assert
-that the audit catches it.
+`lean/check.sh` pipes the audit below through `audit/verify-axioms.sh`, which
+must reject the proof: the audit reports the planted axiom by name.
 
 The claim is the same false one as in `PlantedSorry.lean`: the median of an
 even sample takes the upper middle value. Here it is "proved" from an axiom

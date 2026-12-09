@@ -9,7 +9,7 @@ planted counterexample to cover `sorry` as well as a planted `axiom` and
 
 This file is deliberately broken. It is *not* part of the library build
 (`lakefile.toml` does not list it as a target and it lives outside the
-library root), and `lean/audit.sh` and the CI job assert that it is caught:
+library root), and `lean/check.sh` and the CI job assert that it is caught:
 `lake build --wfail` rejects it, because `sorry` is a warning that `--wfail`
 turns into an error, and the axiom audit reports `sorryAx`.
 
