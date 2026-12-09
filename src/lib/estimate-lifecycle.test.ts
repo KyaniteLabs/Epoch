@@ -21,6 +21,12 @@ import { computeDashboardData } from "./dashboard-data.js";
 const NOW = Date.parse("2026-11-10T12:00:00.000Z");
 const PAST = "2026-11-01T00:00:00.000Z";
 const FUTURE = "2026-12-01T00:00:00.000Z";
+// NOW/PAST/FUTURE are only safe in tests that pass `NOW` explicitly. The ledger-backed
+// tests (getPendingEstimates(), computeDashboardData(), the record_actual paths) read
+// Date.now(), so a row that must still be PENDING needs a wall-clock-relative expiry.
+// A fixed date there is a time bomb: FUTURE turned every "pending" row EXPIRED once the
+// clock passed 2026-12-01, and failed three tests.
+const pendingExpiry = (): string => new Date(Date.now() + 86_400_000).toISOString();
 
 // Exhaustive by construction: adding a stage to ESTIMATE_STAGES without a row
 // here is a type error, and the iteration tests below then cover it.
@@ -124,17 +130,17 @@ describe("getPendingEstimates — derived stage, not isExcluded()'s first reason
   it("drops an expired synthetic-id estimate (old code listed it as pending)", () => {
     // isExcluded() reports synthetic_id BEFORE ttl_expired, so the old filter
     // (`reason === "ttl_expired"`) never saw the expiry and kept the row.
-    writeJsonl("estimates.jsonl", [estimateRow("seed-expired", PAST), estimateRow("live", FUTURE)]);
+    writeJsonl("estimates.jsonl", [estimateRow("seed-expired", PAST), estimateRow("live", pendingExpiry())]);
     const ids = getPendingEstimates(50).map((e) => e.id);
     expect(ids).toEqual(["live"]);
   });
 
   it("lists pending, hides expired and recorded", () => {
     writeJsonl("estimates.jsonl", [
-      estimateRow("p", FUTURE),
+      estimateRow("p", pendingExpiry()),
       estimateRow("legacy-no-ttl"),
       estimateRow("x", PAST),
-      estimateRow("r", FUTURE),
+      estimateRow("r", pendingExpiry()),
     ]);
     writeJsonl("feedback.jsonl", [{ estimateId: "r", actualHours: 3, reportedAt: "2026-10-02T00:00:00.000Z" }]);
     expect(getPendingEstimates(50).map((e) => e.id)).toEqual(["p", "legacy-no-ttl"]);
@@ -143,7 +149,7 @@ describe("getPendingEstimates — derived stage, not isExcluded()'s first reason
 
 describe("dashboard expiredPending — counts every expired estimate", () => {
   it("counts a quarantined estimate whose TTL elapsed (old code missed it)", () => {
-    writeJsonl("estimates.jsonl", [estimateRow("plain", PAST), estimateRow("flagged", PAST), estimateRow("fresh", FUTURE)]);
+    writeJsonl("estimates.jsonl", [estimateRow("plain", PAST), estimateRow("flagged", PAST), estimateRow("fresh", pendingExpiry())]);
     writeJsonl("estimates.flags.jsonl", [
       { id: "flagged", seq: 1, recordedAt: "2026-10-05T00:00:00.000Z", quarantined: true, reason: "manual" },
     ]);
@@ -153,7 +159,7 @@ describe("dashboard expiredPending — counts every expired estimate", () => {
 
 describe("record_actual through the real write paths", () => {
   it("single and batch paths both accept EXPIRED and refuse RECORDED as duplicate", () => {
-    writeJsonl("estimates.jsonl", [estimateRow("e-exp", PAST), estimateRow("e-pend", FUTURE)]);
+    writeJsonl("estimates.jsonl", [estimateRow("e-exp", PAST), estimateRow("e-pend", pendingExpiry())]);
     expect(recordActualDetailed("e-exp", 2)).toMatchObject({ ok: true });
     expect(recordActualDetailed("e-exp", 2)).toEqual({ ok: false, reason: "duplicate" });
     const batch = batchRecordActuals([
