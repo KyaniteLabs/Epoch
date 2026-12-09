@@ -64,7 +64,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          elan toolchain install "$(cat lean/lean-toolchain)"
+          toolchain="$(cat lean/lean-toolchain)"
+          elan toolchain install "$toolchain"
+          elan default "$toolchain"
           lake --version
       - name: Build, audit axioms (allow-list gate), and exercise the five planted counterexamples
         run: bash lean/check.sh
