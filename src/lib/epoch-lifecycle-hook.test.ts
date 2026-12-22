@@ -2,6 +2,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	chmodSync,
+	constants,
 	cpSync,
 	existsSync,
 	lstatSync,
@@ -10,6 +11,7 @@ import {
 	readFileSync,
 	readdirSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	rmdirSync,
 	statSync,
@@ -177,11 +179,13 @@ const NO_HARD_LINKS_THROW =
 
 /**
  * A copy of the hook, optionally with the Kimi hold lifted (the qualification's
- * future-contract fixture), the runtime pin replaced by a fixture pin, and/or
- * a hard-link call made to fail the way a filesystem without hard links
- * answers it (EPERM). Each substitution must actually change the text, so a
- * renamed constant or a dropped pin block fails here instead of silently
- * testing the wrong hook.
+ * future-contract fixture), the runtime pin replaced by a fixture pin, a
+ * hard-link call made to fail the way a filesystem without hard links answers
+ * it (EPERM), and/or one block injected right after an exact line of the
+ * source — what another process would do in the gap between a read and the
+ * mutation that follows it (Security round 3, R6). Each substitution must
+ * actually change the text, so a renamed constant, a dropped pin block or a
+ * moved anchor fails here instead of silently testing the wrong hook.
  */
 function writeHook(
 	dir: string,
@@ -189,6 +193,7 @@ function writeHook(
 		liftKimiHold?: boolean;
 		pin?: RuntimePin;
 		noHardLinks?: "claim" | "put-back" | "all";
+		interleave?: { anchor: string; injected: string };
 	} = {},
 ): string {
 	mkdirSync(dir, { recursive: true });
@@ -218,6 +223,11 @@ function writeHook(
 			expect(source.split(line)).toHaveLength(2);
 			source = source.replace(line, NO_HARD_LINKS_THROW);
 		}
+	}
+	if (options.interleave) {
+		const { anchor, injected } = options.interleave;
+		expect(source.split(anchor)).toHaveLength(2);
+		source = source.replace(anchor, `${anchor}\n${injected}`);
 	}
 	const hookPath = join(dir, "epoch-lifecycle-hook.mjs");
 	writeFileSync(hookPath, source);
@@ -331,6 +341,39 @@ function installStubRuntime(
 	writeTrusted(join(root, "dist", "chunk-fixture.js"), "// fixture chunk\n");
 }
 
+let sharedNodeModules: string | undefined;
+
+/**
+ * The repository's node_modules as a copy under the clean temp base, every
+ * directory 0755 and every file 0644 (an executable keeps its x bit). The
+ * hook custody-checks every node_modules on the package root's path (Security
+ * round 3, R5), and the checkout's own chain is group-writable under umask
+ * 002, so the real CLI's dependencies are linked from here. Made once per
+ * run; removed with the other temp roots.
+ */
+function trustedNodeModules(): string {
+	if (sharedNodeModules) return sharedNodeModules;
+	const target = join(tempRoot("epoch-hook-nm-"), "node_modules");
+	cpSync(join(REPO_ROOT, "node_modules"), target, {
+		recursive: true,
+		verbatimSymlinks: true,
+		mode: constants.COPYFILE_FICLONE,
+	});
+	const normalize = (dir: string) => {
+		chmodSync(dir, 0o755);
+		for (const entry of readdirSync(dir, { withFileTypes: true })) {
+			const abs = join(dir, entry.name);
+			if (entry.isSymbolicLink()) continue;
+			if (entry.isDirectory()) normalize(abs);
+			else if (entry.isFile())
+				chmodSync(abs, statSync(abs).mode & 0o100 ? 0o755 : 0o644);
+		}
+	};
+	normalize(target);
+	sharedNodeModules = target;
+	return target;
+}
+
 /**
  * The real built CLI as a moved package: dist/ copied (mode 0644 so the trust
  * check passes under any umask), the repository's package.json, and data/
@@ -348,8 +391,9 @@ function installRealRuntime(root: string): void {
 		readFileSync(join(REPO_ROOT, "package.json"), "utf8"),
 	);
 	// The CLI runs from its own package root, so its bare imports must resolve
-	// from there: link the repository's node_modules and data/ into the copy.
-	symlinkSync(join(REPO_ROOT, "node_modules"), join(root, "node_modules"), "dir");
+	// from there: link a custody-clean node_modules and the repository's data/
+	// into the copy.
+	symlinkSync(trustedNodeModules(), join(root, "node_modules"), "dir");
 	symlinkSync(join(REPO_ROOT, "data"), join(root, "data"), "dir");
 }
 
@@ -613,10 +657,16 @@ describe("epoch lifecycle hook", () => {
 			const result = runHook(hookPath, hookEnv(home, dataDir), {}, ["--check"]);
 
 			expect(result.status, result.stderr).toBe(0);
+			const firstLine = result.stdout.trim().split("\n")[0] ?? "";
+			expect(firstLine.startsWith(join(home, "workspaces", "Epoch", "dist", "index.js"))).toBe(true);
+			expect(firstLine.endsWith(` ${PACKAGE_VERSION}`)).toBe(true);
+			// --check then says exactly what it verified: the pinned files, and
+			// the dependency tree it custody-checked but did not content-pin
+			// (Security round 3, R5) — here the linked node_modules, by target.
+			expect(result.stdout).toContain("NOT content-pinned:");
 			expect(result.stdout).toContain(
-				join(home, "workspaces", "Epoch", "dist", "index.js"),
+				`  ${join(home, "workspaces", "Epoch", "node_modules")} -> `,
 			);
-			expect(result.stdout.trim().endsWith(PACKAGE_VERSION)).toBe(true);
 		},
 		120_000,
 	);
@@ -1695,6 +1745,305 @@ describe("concurrency, atomicity and custody", () => {
 			expect(accepted.status, accepted.stderr).toBe(0);
 			expect(lastEvent(readJsonl(fx.log))["event"]).toBe("session_started");
 			expect(calls(fx.callsPath)).toHaveLength(1);
+		});
+	});
+
+	// ---------------------------------------------------------------------------
+	// Security round 3 at 3f1c0f88 (PR review 6466713828), two required changes:
+	// R5 the pin did not cover the CLI's dependencies while the hook said it
+	// executed "only the pinned bytes"; R6 a receipt was trusted by name, not by
+	// identity, on the mutate paths (kai's 25625, points 1 and 2, reproduced as
+	// K1 and K2). Product's ruling (25627): walk — custody-check every
+	// node_modules on the path from the package root to /; take first, then
+	// validate the taken bytes; a removal acts only on a file this process
+	// created. No override, no narrower claim.
+	// ---------------------------------------------------------------------------
+	describe("Security round 3 at 3f1c0f88 (R5, R6)", () => {
+		/** An npm-shaped dependency tree under the stub root: one package and a .bin link to it. */
+		function installDependencyTree(stubRoot: string): string {
+		const tree = join(stubRoot, "node_modules");
+		mkdirTrusted(tree);
+		writeTrusted(
+			join(tree, "commander", "package.json"),
+			JSON.stringify({ name: "commander", version: "15.0.0", bin: { commander: "index.js" } }),
+		);
+		writeTrusted(
+			join(tree, "commander", "index.js"),
+			"// dependency fixture: custody-checked by the hook, never hashed\n",
+		);
+		mkdirTrusted(join(tree, ".bin"));
+		symlinkSync(join("..", "commander", "index.js"), join(tree, ".bin", "commander"), "file");
+		return tree;
+		}
+
+		const recordCalls = (callsPath: string) =>
+		calls(callsPath)
+			.filter((call) => call.args[0] === "record-actual")
+			.map((call) => call.args[call.args.indexOf("--estimate-id") + 1]);
+
+		describe("R5: the dependency trees are custody-checked, and the hook says exactly that", () => {
+		it("a dependency file writable by group or others refuses the runtime by name — at Start and from --check", () => {
+			const fx = raceFixture();
+			installDependencyTree(fx.stubRoot);
+			const offender = join(fx.stubRoot, "node_modules", "commander", "index.js");
+			chmodSync(offender, 0o664);
+			const refused = runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			expect(refused.status).toBe(0);
+			expect(refused.stderr).toContain(
+				`writable by group or others: ${offender} (a dependency tree of the runtime`,
+			);
+			expect(lastEvent(readJsonl(fx.log))["reason"]).toBe("epoch_bin_invalid");
+			expect(calls(fx.callsPath)).toHaveLength(0);
+			expect(existsSync(receiptPath(fx.dataDir, "s1"))).toBe(false);
+			const check = runHook(fx.hookPath, fx.env, {}, ["--check"]);
+			expect(check.status).toBe(2);
+			expect(check.stderr).toContain(`writable by group or others: ${offender}`);
+		});
+
+		it("a group-writable directory inside a dependency tree is refused by name", () => {
+			const fx = raceFixture();
+			installDependencyTree(fx.stubRoot);
+			const offender = join(fx.stubRoot, "node_modules", "commander");
+			chmodSync(offender, 0o775);
+			const refused = runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			expect(refused.stderr).toContain(
+				`writable by group or others: ${offender} (a dependency tree of the runtime`,
+			);
+			expect(calls(fx.callsPath)).toHaveLength(0);
+		});
+
+		it("a node_modules above the package root is on the path and is checked too", () => {
+			const fx = raceFixture();
+			const offender = join(fx.home, "node_modules", "leftover", "index.js");
+			writeTrusted(offender, "// stale global-style install\n");
+			chmodSync(offender, 0o664);
+			const refused = runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			expect(refused.stderr).toContain(
+				`writable by group or others: ${offender} (a dependency tree of the runtime, resolved from ${join(fx.home, "node_modules")})`,
+			);
+			expect(calls(fx.callsPath)).toHaveLength(0);
+		});
+
+		it("an npm-shaped tree — a .bin symlink inside it — is accepted, and --check states what is and is not verified", () => {
+			const fx = raceFixture();
+			const tree = installDependencyTree(fx.stubRoot);
+			const started = runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			expect(started.status, started.stderr).toBe(0);
+			expect(lastEvent(readJsonl(fx.log))["event"]).toBe("session_started");
+			const check = runHook(fx.hookPath, fx.env, {}, ["--check"]);
+			expect(check.status, check.stderr).toBe(0);
+			const [first, pinned, trees, ...rest] = check.stdout.trim().split("\n");
+			expect(first).toBe(`${join(fx.stubRoot, "dist", "index.js")} ${STUB_VERSION}`);
+			expect(pinned).toBe(
+				`verified: package.json and 2 files under dist/ match the ${STUB_VERSION} pin (sha256) and are owned by the current user, not writable by group or others; every directory from the package root up to / is owned by root or the current user, not writable by group or others`,
+			);
+			expect(trees).toBe(
+				"dependency trees, custody-checked (every file and directory owned by root or the current user, not writable by group or others; symlinks followed), NOT content-pinned:",
+			);
+			expect(rest).toEqual([`  ${tree}: files 2, directories 3, symlinks 1`]);
+			// Without any node_modules on the path, --check says so rather than implying a tree was checked.
+			const bare = raceFixture();
+			const bareCheck = runHook(bare.hookPath, bare.env, {}, ["--check"]);
+			expect(bareCheck.stdout.trim().split("\n").at(-1)).toBe(
+				"dependency trees: none — no node_modules exists on the path from the package root to /",
+			);
+		});
+
+		it("a symlink is followed to its target: a group-writable target is refused, a clean one accepted, a dangling link refused", () => {
+			const fx = raceFixture();
+			const tree = installDependencyTree(fx.stubRoot);
+			const elsewhere = join(fx.home, "elsewhere");
+			mkdirTrusted(elsewhere);
+			writeTrusted(join(elsewhere, "index.js"), "// linked dependency\n");
+			symlinkSync(elsewhere, join(tree, "linked"), "dir");
+			const link = join(tree, "linked");
+
+			chmodSync(elsewhere, 0o775);
+			const refused = runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			expect(refused.stderr).toContain(
+				`writable by group or others: ${elsewhere} (symlinked from ${link})`,
+			);
+			expect(calls(fx.callsPath)).toHaveLength(0);
+
+			chmodSync(elsewhere, 0o755);
+			const accepted = runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			expect(accepted.status, accepted.stderr).toBe(0);
+			expect(calls(fx.callsPath)).toHaveLength(1);
+
+			unlinkSync(join(tree, "linked"));
+			const dangling = join(tree, "dangling");
+			symlinkSync(join(tree, "no-such-package", "index.js"), dangling, "file");
+			const torn = runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s2", fx.home));
+			expect(torn.stderr).toContain(`dangling symlink: ${dangling}`);
+			expect(calls(fx.callsPath)).toHaveLength(1);
+		});
+		});
+
+		describe("R6: receipts are acted on by identity — take first, then validate the taken bytes", () => {
+		// The lines right before each take: the Stop's in stopTurn, the Start's
+		// take of a receipt it judged stale in startTurn. The block lands between
+		// the read and the take, where another process can change the name.
+		const STOP_TAKE_ANCHOR = "	const closingFile = closingFileFor(sessionId);";
+		const START_TAKE_ANCHOR = "			const takeName = closingFileFor(sessionId);";
+		/**
+		 * What another process does in the gap: with TEST_INTERLEAVE_DEAD_PID, a
+		 * Stop takes the receipt and dies (its take name carries the dead pid);
+		 * then a receipt read from TEST_INTERLEAVE lands at the active name.
+		 */
+		const INTERLEAVE = [
+			"if (process.env.TEST_INTERLEAVE) {",
+			'	const __fs = await import("node:fs");',
+			"	if (process.env.TEST_INTERLEAVE_DEAD_PID) {",
+			"		__fs.renameSync(sessionFile, `${LOG_DIR}/closing-${safeSessionId(sessionId)}-${Date.now()}-${process.env.TEST_INTERLEAVE_DEAD_PID}-dead.json`);",
+			"	}",
+			"	__fs.writeFileSync(sessionFile, __fs.readFileSync(process.env.TEST_INTERLEAVE), { mode: 0o600 });",
+			"}",
+		].join("\n");
+
+		const laterReceipt = (fx: ReturnType<typeof raceFixture>, estimateId: string, hoursAgo: number) => ({
+			estimateId,
+			sessionId: "s1",
+			cwd: fx.home,
+			startedAt: new Date(Date.now() - hoursAgo * 3_600_000).toISOString(),
+			lifecycleClient: "codex",
+		});
+
+		it("K1: between a Stop's read and its take a newer receipt lands at the name — preserved, and nothing recorded from the read", () => {
+			const fx = raceFixture({ distinctEstimateIds: true });
+			runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			ageReceipt(fx.dataDir, "s1", 1);
+			const first = String(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]);
+			// Stop D: takes the receipt and dies.
+			const deadPid = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid as number;
+			const newer = join(fx.home, "newer.json");
+			writeFileSync(newer, JSON.stringify(laterReceipt(fx, "newer-turn", 0.5)));
+			const hookPath = writeHook(join(fx.home, "hook-k1"), {
+				pin: pinFor(fx.stubRoot),
+				interleave: { anchor: STOP_TAKE_ANCHOR, injected: INTERLEAVE },
+			});
+			const stop = runHook(
+				hookPath,
+				{ ...fx.env, TEST_INTERLEAVE: newer, TEST_INTERLEAVE_DEAD_PID: String(deadPid) },
+				codexPayload("Stop", "s1", fx.home),
+			);
+			expect(stop.status, stop.stderr).toBe(0);
+			// The newer receipt is intact at the active name; the one the dead
+			// Stop took is reconciled once — by the ledger, never from the read.
+			expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("newer-turn");
+			expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]);
+			expect(recordCalls(fx.callsPath)).toEqual([first]);
+			const events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"])).toEqual([
+				"session_started",
+				"receipt_take_mismatch",
+				"closing_reconciled",
+			]);
+			expect(events[1]).toMatchObject({
+				hookEvent: "Stop",
+				expected: `estimate ${first}`,
+				found: "estimate newer-turn",
+				reason: "different_receipt",
+				action: "put_back",
+			});
+			expect(events[2]).toMatchObject({ estimateId: first });
+		}, 30_000);
+
+		it("K2: a Start that judged a receipt stale finds a fresh one at the take — preserved, and no second estimate spent", () => {
+			const fx = raceFixture();
+			writeReceipt(fx.dataDir, "s1", laterReceipt(fx, "stale-13h", 13));
+			const fresh = join(fx.home, "fresh.json");
+			writeFileSync(fresh, JSON.stringify(laterReceipt(fx, "fresh-valid", 0.2)));
+			const hookPath = writeHook(join(fx.home, "hook-k2"), {
+				pin: pinFor(fx.stubRoot),
+				interleave: { anchor: START_TAKE_ANCHOR, injected: INTERLEAVE },
+			});
+			const start = runHook(
+				hookPath,
+				{ ...fx.env, TEST_INTERLEAVE: fresh },
+				codexPayload("UserPromptSubmit", "s1", fx.home),
+			);
+			expect(start.status, start.stderr).toBe(0);
+			expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("fresh-valid");
+			expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]);
+			expect(calls(fx.callsPath)).toHaveLength(0);
+			const events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"])).toEqual([
+				"receipt_take_mismatch",
+				"skip_existing_session",
+			]);
+			expect(events[0]).toMatchObject({
+				hookEvent: "UserPromptSubmit",
+				expected: "estimate stale-13h",
+				found: "estimate fresh-valid",
+				reason: "skip_existing_session",
+				action: "put_back",
+			});
+		}, 30_000);
+
+		it("after the CLI call, a Start replaces its claim only by identity — a later turn's receipt at the name is neither removed nor overwritten", async () => {
+			const fx = raceFixture({ pertDelayMs: 1500, distinctEstimateIds: true });
+			const start = startHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			await waitFor(
+				() => existsSync(receiptPath(fx.dataDir, "s1")) && calls(fx.callsPath).length === 1,
+				"the claim and the CLI call",
+			);
+			// The estimate is in flight; a later turn's final receipt takes the name.
+			renameSync(receiptPath(fx.dataDir, "s1"), join(fx.home, "displaced-claim.json"));
+			writeReceipt(fx.dataDir, "s1", laterReceipt(fx, "later-turn", 1));
+			const done = await start.done;
+			expect(done.status, done.stderr).toBe(0);
+			// The later receipt is untouched. The Start's own final receipt is
+			// whole under a closing name, and the ledger names both.
+			expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("later-turn");
+			const closings = closingNames(fx.dataDir);
+			expect(closings).toHaveLength(1);
+			expect(closingReceipt(fx.dataDir, closings[0] as string)["estimateId"]).toBe("synthetic-id-1");
+			const events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"])).toEqual([
+				"receipt_take_mismatch",
+				"receipt_orphaned",
+				"session_started",
+			]);
+			expect(events[0]).toMatchObject({
+				expected: expect.stringMatching(/^claim \d+-[0-9a-z]{1,8}$/),
+				found: "estimate later-turn",
+				reason: "not_this_claim",
+				action: "put_back",
+			});
+			expect(events[2]).toMatchObject({ estimateId: "synthetic-id-1", receipt: "closing" });
+			// The next Stop records the later turn and clears the orphan, whose
+			// elapsed is below the minimum.
+			const stop = await spawnHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+			expect(stop.status, stop.stderr).toBe(0);
+			const after = readJsonl(fx.log).slice(3);
+			expect(after.map((event) => event["event"])).toEqual(["session_recorded", "session_skipped"]);
+			expect(after[1]).toMatchObject({ reason: "below_minimum_actual", estimateId: "synthetic-id-1" });
+			expect(receiptNames(fx.dataDir)).toEqual([]);
+			expect(recordCalls(fx.callsPath)).toEqual(["later-turn"]);
+		}, 30_000);
+
+		it("after a failed estimate, a Start releases only its own claim — a later turn's receipt at the name survives", async () => {
+			const fx = raceFixture({ pertDelayMs: 1500 });
+			// pert-estimate answers without a feedbackRef: the estimate fails.
+			const stub = readFileSync(join(fx.stubRoot, "dist", "index.js"), "utf8");
+			expect(stub).toContain("feedbackRef: id, expected: 1");
+			writeTrusted(
+				join(fx.stubRoot, "dist", "index.js"),
+				stub.replace("feedbackRef: id, expected: 1", "expected: 1"),
+			);
+			const hookPath = writeHook(join(fx.home, "hook"), { pin: pinFor(fx.stubRoot) });
+			const start = startHook(hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			await waitFor(() => calls(fx.callsPath).length === 1, "the CLI call");
+			renameSync(receiptPath(fx.dataDir, "s1"), join(fx.home, "displaced-claim.json"));
+			writeReceipt(fx.dataDir, "s1", laterReceipt(fx, "later-turn", 1));
+			const done = await start.done;
+			expect(done.status, done.stderr).toBe(0);
+			expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("later-turn");
+			expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]);
+			const events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"])).toEqual(["estimate_failed", "receipt_take_mismatch"]);
+			expect(events[1]).toMatchObject({ reason: "not_this_claim", action: "put_back" });
+		}, 30_000);
 		});
 	});
 });

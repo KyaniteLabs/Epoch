@@ -25,22 +25,31 @@
 //   A payload without a session id or with a relative cwd is refused.
 //
 // Receipts are written whole or not at all. A Start claims its slot with a
-//   pending receipt before it spends an estimate (exclusive create), a Stop
-//   takes the receipt by rename before it records, and the final receipt is
-//   renamed into place. Overlapping Starts yield one estimate, duplicate Stops
-//   one actual, and a receipt that cannot be read is never destroyed while it
-//   is young — it may be another process's write still in flight. Every take
-//   gets its own closing name (closing-<id>-<taken-at>-<pid>-<rand>.json), so
-//   two Stops in flight never share a file; a Stop that fails puts its
-//   receipt back by hard link to the active name, never by replacing it, and
-//   when a newer turn already owns the slot the receipt stays under its
-//   closing name. A Stop that dies leaves that closing receipt behind; the
-//   next Start or Stop for the session reconciles it once the taking process
-//   is gone or the take is older than the closing window: record-actual is
-//   retried once, the CLI's one-actual rule turns a duplicate refusal into
-//   "already recorded", and any other failure keeps the receipt under a
-//   `closing_orphan` ledger line. No process renames onto or removes a
-//   receipt it did not create, except that reconciliation.
+//   pending receipt before it spends an estimate (exclusive create from a
+//   private temp file), a Stop takes the receipt by rename before it records,
+//   and the final receipt is linked into place exclusively. Overlapping Starts
+//   yield one estimate, duplicate Stops one actual, and a receipt that cannot
+//   be read is never destroyed while it is young — it may be another
+//   process's write still in flight.
+//
+// Receipts are acted on by identity, never by name. The active name
+//   (active-<safe-session-id>.json) is only read; every change goes through
+//   an atomic take — a rename to a name unique to this process and this take
+//   (closing-<id>-<taken-at>-<pid>-<rand>.json) — and the decision is made on
+//   the bytes taken, never on an earlier read. A Stop that holds something
+//   other than what it read puts it back without replacing and logs
+//   `receipt_take_mismatch`; nothing is recorded from a read alone. A Start's
+//   pending claim carries a claim id (pid + random) and is removed or
+//   replaced only after it has been taken and found to carry that id. A Stop
+//   that fails puts its receipt back by hard link to the active name, never by
+//   replacing it, and when a newer turn already owns the slot the receipt
+//   stays under its closing name. A Stop that dies leaves that closing
+//   receipt behind; the next Start or Stop for the session reconciles it once
+//   the taking process is gone or the take is older than the closing window:
+//   record-actual is retried once, the CLI's one-actual rule turns a duplicate
+//   refusal into "already recorded", and any other failure keeps the receipt
+//   under a `closing_orphan` ledger line. No process renames onto or removes
+//   a receipt it did not create, except that reconciliation.
 //
 // Kimi hold:
 //   KIMI_NATIVE_CONTRACT_VERIFIED is a source constant set to false. While it
@@ -52,7 +61,7 @@
 //   client_type, so a Codex allow-list is not possible); unknown values are
 //   refused. An agent_id other than "main" is never a main lifecycle event.
 //
-// Runtime resolution — the hook executes only the pinned bytes:
+// Runtime resolution — what is verified before anything executes:
 //   1. EPOCH_BIN — explicit entry (dist/index.js). Set means set: "" is not
 //      "unset" and is refused, and a set-but-invalid EPOCH_BIN fails loudly
 //      without falling back to any other install.
@@ -62,17 +71,28 @@
 //      layouts — and exactly one distinct runtime must result. Two different
 //      valid runtimes are refused as ambiguous; two paths to one runtime are
 //      one. Nothing is first-wins.
-//   A candidate is valid only when its files are owned by the current user and
-//   not group/other-writable, its package.json is @kyanitelabs/epoch at the
-//   pinned version with bin.epoch = dist/index.js, and package.json plus every
-//   file under dist/ hash to RUNTIME_PIN. dist/index.js imports 16 sibling
-//   chunks, so pinning index.js alone would leave code that runs unpinned.
-//   The package root, dist/ and every directory under it are trust-checked
-//   too, and every directory above the root up to / must be owned by root or
-//   the current user and not group- or other-writable — a writable ancestor
-//   could rename the verified tree away before it executes — so no one else
-//   can swap a verified file; the current user is the trust boundary, as for
-//   the hook itself.
+//   A candidate is valid only when both of these hold:
+//   - Own files, content-pinned: package.json is @kyanitelabs/epoch at the
+//     pinned version with bin.epoch = dist/index.js, and package.json plus
+//     every file under dist/ hash to RUNTIME_PIN (dist/index.js imports 16
+//     sibling chunks, so pinning index.js alone would leave code that runs
+//     unpinned). Each is owned by the current user and not group/other-
+//     writable; the package root, dist/ and every directory under it are
+//     trust-checked too, and every directory above the root up to / must be
+//     owned by root or the current user and not group- or other-writable — a
+//     writable ancestor could rename the verified tree away before it
+//     executes.
+//   - Dependency trees, custody-checked and NOT content-pinned: every
+//     node_modules on the path from the package root up to / that exists (the
+//     package's own first) is walked recursively. Each file and directory must
+//     be owned by root or the current user and not group/other-writable; a
+//     symlink is followed to its target, which must pass the same checks
+//     together with the chain above it; a dangling link is refused. The
+//     dependencies' bytes are not hashed: a dependency file the current user
+//     can write is not detected by this hook. --check prints the trees.
+//   The current user is the trust boundary, as for the hook itself. Outside
+//   this claim: the node binary (the one running this hook) and Node's
+//   built-in modules are not verified.
 //
 // Spawn: the CLI runs with cwd = its package root and an allow-listed
 // environment. No EPOCH_TELEMETRY* or EPOCH_TELEMETRY_SUBMIT_* variable
@@ -86,10 +106,12 @@
 //
 // Flags:
 //   --check   resolve and verify the runtime, prove it prints the pinned
-//             version, print "<path> <version>" and exit 0. Exits 2 when
-//             nothing valid resolves (or more than one does), 3 when the
-//             resolved CLI does not print the pinned version (the npm-bin
-//             symlink entry-check failure).
+//             version, print "<path> <version>", then what was verified — the
+//             pinned files and every dependency tree custody-checked, which
+//             are not content-pinned — and exit 0. Exits 2 when nothing valid
+//             resolves (or more than one does), 3 when the resolved CLI does
+//             not print the pinned version (the npm-bin symlink entry-check
+//             failure).
 //
 // Env:
 //   EPOCH_BIN                          explicit CLI entry (dist/index.js)
@@ -386,8 +408,130 @@ function listTree(root, base) {
 }
 
 /**
- * Full verification of one candidate entry against RUNTIME_PIN. Returns
- * { ok: true, cli, root, version } or { ok: false, reason }.
+ * Custody of one file or directory inside a dependency tree: the question of
+ * ancestorProblem() for the tree's own entries — owned by root or the current
+ * user (a root-owned /usr/local/lib/node_modules is as trustworthy as a
+ * root-owned ancestor) and not group/other-writable. `path` must be a real
+ * path (symlinks resolved).
+ */
+function dependencyProblem(path, kind) {
+	const st = statSync(path);
+	if (kind === "dir" ? !st.isDirectory() : !st.isFile())
+		return kind === "dir" ? "not a directory" : "not a regular file";
+	const self = typeof process.getuid === "function" ? process.getuid() : null;
+	if (self !== null && st.uid !== 0 && st.uid !== self)
+		return `owned by another user (uid ${st.uid})`;
+	if ((st.mode & 0o022) !== 0) return "writable by group or others";
+	return null;
+}
+
+function insideDir(path, dir) {
+	return path === dir || path.startsWith(`${dir}/`);
+}
+
+/**
+ * Walk one dependency tree directory. Every directory is custody-checked
+ * together with the chain above it; every regular file is custody-checked. A
+ * symlink is followed: a target inside one of the trees on the path is walked
+ * as part of that tree, any other target must pass the same checks where it
+ * lives (a directory target is walked too); a dangling link is refused.
+ * `visited` guards against cycles through linked directories; `trees` are the
+ * real paths of every tree on the path. Returns null when the whole directory
+ * passes, else the problem naming the offender.
+ */
+function inspectDependencyDir(dir, trees, visited, report) {
+	if (visited.has(dir)) return null;
+	visited.add(dir);
+	const dirProblem = dependencyProblem(dir, "dir") || ancestorProblem(dir);
+	if (dirProblem) return `${dirProblem}: ${dir}`;
+	report.directories += 1;
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const abs = join(dir, entry.name);
+		if (entry.isSymbolicLink()) {
+			report.links += 1;
+			let target;
+			try {
+				target = realpathSync(abs);
+			} catch {
+				return `dangling symlink: ${abs}`;
+			}
+			if (trees.some((tree) => insideDir(target, tree))) continue;
+			if (statSync(target).isDirectory()) {
+				const problem = inspectDependencyDir(target, trees, visited, report);
+				if (problem) return `${problem} (symlinked from ${abs})`;
+				continue;
+			}
+			const fileProblem =
+				dependencyProblem(target, "file") || ancestorProblem(dirname(target));
+			if (fileProblem) return `${fileProblem}: ${abs} -> ${target}`;
+			report.files += 1;
+			continue;
+		}
+		if (entry.isDirectory()) {
+			const problem = inspectDependencyDir(abs, trees, visited, report);
+			if (problem) return problem;
+			continue;
+		}
+		if (!entry.isFile()) return `not a regular file: ${abs}`;
+		const fileProblem = dependencyProblem(abs, "file");
+		if (fileProblem) return `${fileProblem}: ${abs}`;
+		report.files += 1;
+	}
+	return null;
+}
+
+/**
+ * Every node_modules on the path from the package root up to / that exists,
+ * each custody-checked recursively (see the header): these are the trees Node
+ * resolves the CLI's bare imports from, and the pin does not cover them.
+ * Returns { trees: [{ path, real, files, directories, links }], problem },
+ * `problem` null when every tree passes and otherwise the one offender named.
+ */
+function inspectDependencyTrees(root) {
+	const trees = [];
+	let problem = null;
+	try {
+		const found = [];
+		for (let dir = root; ; dir = dirname(dir)) {
+			const candidate = join(dir, "node_modules");
+			try {
+				if (statSync(candidate).isDirectory()) found.push(candidate);
+			} catch {
+				/* absent or dangling: Node resolves nothing from it */
+			}
+			if (dirname(dir) === dir) break;
+		}
+		// Every real tree first, so a link from one into another is known to
+		// lead inside a tree that is walked; two paths to one tree are one.
+		const unique = [];
+		const seen = new Set();
+		for (const candidate of found) {
+			const real = realpathSync(candidate);
+			if (seen.has(real)) continue;
+			seen.add(real);
+			unique.push({ candidate, real });
+		}
+		const reals = unique.map((tree) => tree.real);
+		const visited = new Set();
+		for (const { candidate, real } of unique) {
+			const report = { path: candidate, real, files: 0, directories: 0, links: 0 };
+			trees.push(report);
+			const text = inspectDependencyDir(real, reals, visited, report);
+			if (text) {
+				problem = `${text} (a dependency tree of the runtime, resolved from ${candidate})`;
+				break;
+			}
+		}
+	} catch (err) {
+		problem = `${firstLine(String(err?.message ?? err))} (a dependency tree of the runtime)`;
+	}
+	return { trees, problem };
+}
+
+/**
+ * Full verification of one candidate entry against RUNTIME_PIN, then the
+ * custody of its dependency trees. Returns { ok: true, cli, root, version,
+ * dependencyTrees } or { ok: false, reason }.
  */
 function inspectRuntime(entry) {
 	try {
@@ -457,7 +601,18 @@ function inspectRuntime(entry) {
 				};
 			}
 		}
-		return { ok: true, cli, root, version: manifest.version };
+		// The pinned code imports packages that resolve from node_modules at
+		// run time; those trees are custody-checked (owner and mode), never
+		// hashed — see the header.
+		const dependencies = inspectDependencyTrees(root);
+		if (dependencies.problem) return { ok: false, reason: dependencies.problem };
+		return {
+			ok: true,
+			cli,
+			root,
+			version: manifest.version,
+			dependencyTrees: dependencies.trees,
+		};
 	} catch (err) {
 		return { ok: false, reason: firstLine(String(err?.message ?? err)) };
 	}
@@ -640,18 +795,18 @@ function noHardLinks(err) {
 }
 
 /**
- * Create the receipt unless the slot is already taken. The content is written
- * to a private temp file and hard-linked into place, so the final path either
- * does not exist or holds a whole receipt, and two overlapping Starts agree on
- * one winner (EEXIST). On a filesystem without hard links the final name is
- * created exclusively (O_EXCL) from the same bytes instead: still one winner,
- * though a reader may catch a torn file for an instant — that is the
- * unreadable path, which never destroys a young receipt. True when this call
- * created it.
+ * Publish `bytes` at the active name unless the slot is already taken. The
+ * content is written to a private temp file and hard-linked into place, so
+ * the final path either does not exist or holds whole bytes, and two
+ * overlapping writers agree on one winner (EEXIST). On a filesystem without
+ * hard links the final name is created exclusively (O_EXCL) from the same
+ * bytes instead: still one winner, though a reader may catch a torn file for
+ * an instant — that is the unreadable path, which never destroys a young
+ * receipt. True when this call created the name. Used for a Start's pending
+ * claim and for its final receipt; nothing is ever renamed onto the name.
  */
-function claimReceipt(sessionFile, receipt) {
+function publishExclusive(sessionFile, bytes) {
 	ensureStateDir();
-	const bytes = JSON.stringify(receipt, null, 2);
 	const temp = writeTempReceipt(sessionFile, bytes);
 	try {
 		linkSync(temp, sessionFile);
@@ -676,20 +831,51 @@ function claimReceipt(sessionFile, receipt) {
 	}
 }
 
-/** Replace the receipt atomically; a reader sees the old or the new whole file. */
-function replaceReceipt(sessionFile, receipt) {
-	ensureStateDir();
-	const temp = writeTempReceipt(sessionFile, JSON.stringify(receipt, null, 2));
+/** A claim id unique to this process and this claim: pid + random. */
+function newClaimId() {
+	return `${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * How this process knows a receipt it created: the claim id written into it
+ * and the inode it had at the active name. Both must still match before the
+ * receipt is removed or replaced.
+ */
+function claimIdentity(sessionFile, claimId) {
+	const st = statSync(sessionFile);
+	return { ino: st.ino, dev: st.dev, claimId };
+}
+
+/** Whether the receipt at `path` is the one `identity` describes. */
+function carriesClaim(path, identity) {
 	try {
-		renameSync(temp, sessionFile);
-	} catch (err) {
-		try {
-			unlinkSync(temp);
-		} catch {
-			/* ignore */
-		}
-		throw err;
+		const st = statSync(path);
+		if (st.ino !== identity.ino || st.dev !== identity.dev) return false;
+		return JSON.parse(readFileSync(path, "utf8"))?.claimId === identity.claimId;
+	} catch {
+		return false;
 	}
+}
+
+/** A receipt read back from disk, in a few words for the ledger. */
+function describeReceipt(read) {
+	if (read.status === "missing") return "missing";
+	if (read.status !== "ok") return "unreadable";
+	const session = read.session;
+	if (typeof session.estimateId === "string" && session.estimateId !== "")
+		return `estimate ${session.estimateId}`;
+	return `pending claim ${safeString(session.claimId) || "without id"}`;
+}
+
+/** Whether two reads describe the same receipt. */
+function sameReceipt(a, b) {
+	if (a.status !== b.status) return false;
+	if (a.status !== "ok") return true;
+	return (
+		a.session.estimateId === b.session.estimateId &&
+		a.session.startedAt === b.session.startedAt &&
+		a.session.claimId === b.session.claimId
+	);
 }
 
 function removeReceipt(sessionFile) {
@@ -701,10 +887,10 @@ function removeReceipt(sessionFile) {
 }
 
 /**
- * Where a Stop moves the receipt while it records. The name is unique to the
- * take — closing-<id>-<taken-at-ms>-<pid>-<rand>.json — so two Stops in flight
- * for one session never share a file, and the name itself says when the take
- * happened and which process holds it.
+ * Where a process moves a receipt it takes: closing-<id>-<taken-at-ms>-
+ * <pid>-<rand>.json — unique to this take, so two takers in flight for one
+ * session never share a file, and the name itself says when the take happened
+ * and which process holds it.
  */
 function closingFileFor(sessionId) {
 	const stamp = `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
@@ -731,13 +917,13 @@ function parseClosingName(name) {
 }
 
 /**
- * A Stop takes the receipt by renaming it to a name unique to this take
- * (atomic), so a duplicate Stop finds nothing left to record and two Stops in
- * flight never share a file. "taken", "gone", or the errno that stopped it.
+ * A taker moves the receipt by renaming it to a name unique to this take
+ * (atomic), so a duplicate Stop finds nothing left to record and two takers
+ * in flight never share a file. "taken", "gone", or the errno that stopped it.
  */
-function takeReceipt(sessionFile, closingFile) {
+function takeReceipt(sessionFile, takeName) {
 	try {
-		renameSync(sessionFile, closingFile);
+		renameSync(sessionFile, takeName);
 		return "taken";
 	} catch (err) {
 		return err?.code === "ENOENT" ? "gone" : safeString(err?.code) || "unknown";
@@ -772,6 +958,104 @@ function putBackReceipt(closingFile, sessionFile) {
 	if (!restored) return closingFile;
 	removeReceipt(closingFile);
 	return sessionFile;
+}
+
+/** The ledger line for a take that did not hold what this process expected. */
+function logTakeMismatch(hookEvent, sessionId, expected, found, reason, action, path) {
+	const estimateId = estimateIdOf(found);
+	logEvent({
+		event: "receipt_take_mismatch",
+		hookEvent,
+		sessionId,
+		expected,
+		found: describeReceipt(found),
+		// The estimate of the receipt actually held, when it has one: the one
+		// that was preserved (or, for a stale one, removed).
+		...(estimateId ? { estimateId } : {}),
+		reason,
+		action,
+		path,
+	});
+}
+
+const putBackAction = (at, sessionFile) =>
+	at === sessionFile ? "put_back" : "left_under_closing_name";
+
+function estimateIdOf(read) {
+	if (read.status !== "ok") return "";
+	const estimateId = read.session.estimateId;
+	return typeof estimateId === "string" ? estimateId : "";
+}
+
+/**
+ * Take whatever holds the active name, then — only when it carries this
+ * process's claim identity — remove it. Anything else is put back without
+ * replacing: it is not ours to remove, and the ledger says so. Returns
+ * "removed", "gone" (nothing held the name) or "not_ours".
+ */
+function takeOwnClaim(sessionFile, sessionId, identity) {
+	const takeName = closingFileFor(sessionId);
+	const taken = takeReceipt(sessionFile, takeName);
+	if (taken === "gone") return "gone";
+	if (taken !== "taken") throw new Error(`could not take the claim: ${taken}`);
+	if (carriesClaim(takeName, identity)) {
+		removeReceipt(takeName);
+		return "removed";
+	}
+	const at = putBackReceipt(takeName, sessionFile);
+	logTakeMismatch(
+		"UserPromptSubmit",
+		sessionId,
+		`claim ${identity.claimId}`,
+		readReceipt(at),
+		"not_this_claim",
+		putBackAction(at, sessionFile),
+		at,
+	);
+	return "not_ours";
+}
+
+/**
+ * Remove this Start's pending claim after the estimate failed: only the file
+ * carrying this process's claim identity goes; a later turn's receipt that
+ * holds the name instead is preserved (see takeOwnClaim).
+ */
+function abandonClaim(sessionFile, sessionId, identity) {
+	try {
+		takeOwnClaim(sessionFile, sessionId, identity);
+	} catch (err) {
+		loudError(`could not release the session claim ${sessionFile}: ${firstLine(String(err))}`);
+	}
+}
+
+/**
+ * Replace this Start's own pending claim with the final receipt. The claim is
+ * taken by rename and removed only when it carries this process's claim id;
+ * the final receipt is then published exclusively, never renamed onto the
+ * name. When a later turn holds the slot instead, that receipt is preserved
+ * and the final receipt stays under a closing name, like any orphaned one,
+ * with a `receipt_orphaned` line. Returns the active path or the closing path.
+ */
+function publishFinalReceipt(sessionFile, sessionId, identity, receipt) {
+	if (takeOwnClaim(sessionFile, sessionId, identity) === "gone") {
+		logTakeMismatch(
+			"UserPromptSubmit",
+			sessionId,
+			`claim ${identity.claimId}`,
+			readReceipt(sessionFile),
+			"claim_gone",
+			"none",
+			sessionFile,
+		);
+	}
+	const bytes = JSON.stringify(receipt, null, 2);
+	if (publishExclusive(sessionFile, bytes)) return sessionFile;
+	// The slot was taken between the take and the publish: keep the final
+	// receipt whole under its own closing name; the next event reconciles it.
+	const orphan = closingFileFor(sessionId);
+	writeFileSync(orphan, bytes, { mode: FILE_MODE, flag: "wx" });
+	logEvent({ event: "receipt_orphaned", sessionId, estimateId: receipt.estimateId, path: orphan });
+	return orphan;
 }
 
 /** Whether a process with this pid exists, ours or another user's. */
@@ -933,6 +1217,28 @@ async function runCheck(runtime) {
 		process.exit(3);
 	}
 	console.log(`${runtime.cli} ${version}`);
+	// Exactly what was verified, in the header's terms: own files content-
+	// pinned, dependency trees custody-checked and not content-pinned.
+	const pinnedFiles = Object.keys(RUNTIME_PIN.files);
+	console.log(
+		`verified: package.json and ${pinnedFiles.length - 1} files under dist/ match the ${RUNTIME_PIN.version} pin (sha256) and are owned by the current user, not writable by group or others; every directory from the package root up to / is owned by root or the current user, not writable by group or others`,
+	);
+	const trees = runtime.dependencyTrees ?? [];
+	if (trees.length === 0) {
+		console.log(
+			"dependency trees: none — no node_modules exists on the path from the package root to /",
+		);
+		return;
+	}
+	console.log(
+		"dependency trees, custody-checked (every file and directory owned by root or the current user, not writable by group or others; symlinks followed), NOT content-pinned:",
+	);
+	for (const tree of trees) {
+		const where = tree.real === tree.path ? tree.path : `${tree.path} -> ${tree.real}`;
+		console.log(
+			`  ${where}: files ${tree.files}, directories ${tree.directories}, symlinks ${tree.links}`,
+		);
+	}
 }
 
 /** Start: spend the estimate, then reconcile any closing receipt a dead Stop left. */
@@ -944,71 +1250,136 @@ async function handleUserPromptSubmit(owner) {
 	}
 }
 
+/**
+ * What a Start does with a receipt, judged on those bytes alone: "leave" (an
+ * event to log, nothing touched) or "replace" (stale, or old and unreadable —
+ * the slot may be claimed once the receipt has been taken).
+ */
+function startVerdict(read, owner, ttlHours) {
+	const sessionId = owner.sessionId;
+	if (read.status === "unreadable") {
+		// Fail-safe: a receipt that cannot be read may be another process's
+		// write still in flight; it is never destroyed while it is young.
+		if (Date.now() - read.mtimeMs < PENDING_WINDOW_MS)
+			return {
+				action: "leave",
+				event: { event: "session_unreadable", hookEvent: "UserPromptSubmit", sessionId },
+			};
+		return { action: "replace" };
+	}
+	const session = read.session;
+	if (!isOwner(session, owner)) {
+		return {
+			action: "leave",
+			event: {
+				event: "skip_other_owner",
+				hookEvent: "UserPromptSubmit",
+				sessionId,
+				lifecycleClient: owner.client,
+			},
+		};
+	}
+	const ageMs = Date.now() - Date.parse(session.startedAt ?? "");
+	const fresh =
+		Number.isFinite(ageMs) && ageMs >= 0 && ageMs < ttlHours * 3_600_000;
+	const hasEstimate =
+		typeof session.estimateId === "string" && session.estimateId !== "";
+	if (fresh && hasEstimate) {
+		return {
+			action: "leave",
+			event: { event: "skip_existing_session", sessionId, estimateId: session.estimateId },
+		};
+	}
+	if (!hasEstimate && fresh && ageMs < PENDING_WINDOW_MS) {
+		// Another Start is mid-estimate for this very session.
+		return { action: "leave", event: { event: "skip_pending_session", sessionId } };
+	}
+	return { action: "replace" };
+}
+
 async function startTurn(owner) {
 	const sessionId = owner.sessionId;
 	const sessionFile = sessionFileFor(sessionId);
 	const ttlHours = envNumber("EPOCH_LIFECYCLE_SESSION_TTL_HOURS", 12);
-	const base = { sessionId, cwd: owner.cwd, lifecycleClient: owner.client };
-	const pendingReceipt = () => ({ ...base, startedAt: new Date().toISOString() });
+	const claimId = newClaimId();
+	const base = { sessionId, cwd: owner.cwd, lifecycleClient: owner.client, claimId };
+	const pendingBytes = () =>
+		JSON.stringify({ ...base, startedAt: new Date().toISOString() }, null, 2);
 
 	// Claim the slot before spending an estimate: a pending receipt with no
 	// estimateId, created exclusively, is what overlapping Starts agree on.
-	let claimed = false;
-	let existing = readReceipt(sessionFile);
-	if (existing.status === "missing") {
-		claimed = claimReceipt(sessionFile, pendingReceipt());
-		if (!claimed) existing = readReceipt(sessionFile);
-	}
-
+	let claimed = publishExclusive(sessionFile, pendingBytes());
 	if (!claimed) {
-		if (existing.status === "unreadable") {
-			// Fail-safe: a receipt that cannot be read may be another process's
-			// write still in flight; it is never destroyed while it is young.
-			logEvent({ event: "session_unreadable", hookEvent: "UserPromptSubmit", sessionId });
-			if (Date.now() - existing.mtimeMs < PENDING_WINDOW_MS) return;
-			removeReceipt(sessionFile);
-			claimed = claimReceipt(sessionFile, pendingReceipt());
+		const judged = readReceipt(sessionFile);
+		if (judged.status === "missing") {
+			// Freed between the attempt and the read: ours to take.
+			claimed = publishExclusive(sessionFile, pendingBytes());
 			if (!claimed) return;
 		} else {
-			const session = existing.session;
-			if (!isOwner(session, owner)) {
-				logEvent({
-					event: "skip_other_owner",
-					hookEvent: "UserPromptSubmit",
-					sessionId,
-					lifecycleClient: owner.client,
-				});
+			const verdict = startVerdict(judged, owner, ttlHours);
+			if (verdict.action === "leave") {
+				logEvent(verdict.event);
 				return;
 			}
-			const ageMs = Date.now() - Date.parse(session.startedAt ?? "");
-			const fresh =
-				Number.isFinite(ageMs) && ageMs >= 0 && ageMs < ttlHours * 3_600_000;
-			const hasEstimate =
-				typeof session.estimateId === "string" && session.estimateId !== "";
-			if (fresh && hasEstimate) {
+			// Stale, or old and unreadable: take it before acting on that
+			// judgment — what the name holds may have changed since the read,
+			// and only the taken bytes decide.
+			const takeName = closingFileFor(sessionId);
+			const taken = takeReceipt(sessionFile, takeName);
+			if (taken === "gone") {
+				/* freed meanwhile; claimed below */
+			} else if (taken !== "taken") {
+				loudError(`could not take the session receipt ${sessionFile}: ${taken}`);
 				logEvent({
-					event: "skip_existing_session",
+					event: "hook_failed",
+					reason: "receipt_take_failed",
 					sessionId,
-					estimateId: session.estimateId,
+					detail: taken,
 				});
 				return;
-			}
-			if (!hasEstimate && fresh && ageMs < PENDING_WINDOW_MS) {
-				// Another Start is mid-estimate for this very session.
-				logEvent({ event: "skip_pending_session", sessionId });
-				return;
+			} else {
+				const held = readReceipt(takeName);
+				const heldVerdict = startVerdict(held, owner, ttlHours);
+				if (heldVerdict.action === "leave") {
+					// Not what was judged: a fresh, valid or in-flight receipt
+					// landed at the name. Preserve it and spend nothing.
+					const at = putBackReceipt(takeName, sessionFile);
+					logTakeMismatch(
+						"UserPromptSubmit",
+						sessionId,
+						describeReceipt(judged),
+						held,
+						heldVerdict.event.event,
+						putBackAction(at, sessionFile),
+						at,
+					);
+					logEvent(heldVerdict.event);
+					return;
+				}
+				if (!sameReceipt(held, judged)) {
+					logTakeMismatch(
+						"UserPromptSubmit",
+						sessionId,
+						describeReceipt(judged),
+						held,
+						"stale_replaced",
+						"removed",
+						takeName,
+					);
+				}
+				removeReceipt(takeName);
 			}
 			logEvent({ event: "stale_session_replaced", sessionId });
-			removeReceipt(sessionFile);
-			claimed = claimReceipt(sessionFile, pendingReceipt());
+			claimed = publishExclusive(sessionFile, pendingBytes());
 			if (!claimed) return;
 		}
 	}
+	const identity = claimIdentity(sessionFile, claimId);
 
 	const runtime = resolveEpochRuntime();
 	if (!runtime.ok) {
 		// Our own claim goes back with us, so the next prompt retries at once.
-		removeReceipt(sessionFile);
+		abandonClaim(sessionFile, sessionId, identity);
 		reportRuntimeFailure(runtime, sessionId);
 		return;
 	}
@@ -1041,7 +1412,7 @@ async function startTurn(owner) {
 			exitCode: result.exitCode,
 			stderr: detail,
 		});
-		removeReceipt(sessionFile);
+		abandonClaim(sessionFile, sessionId, identity);
 		return;
 	}
 
@@ -1059,7 +1430,7 @@ async function startTurn(owner) {
 			reason: "unparsable_output",
 			stdout: firstLine(result.stdout),
 		});
-		removeReceipt(sessionFile);
+		abandonClaim(sessionFile, sessionId, identity);
 		return;
 	}
 
@@ -1075,22 +1446,32 @@ async function startTurn(owner) {
 			cli: runtime.cli,
 			reason: "missing_feedback_ref",
 		});
-		removeReceipt(sessionFile);
+		abandonClaim(sessionFile, sessionId, identity);
 		return;
 	}
 
+	const receipt = {
+		startedAt: new Date().toISOString(),
+		estimateId,
+		...base,
+		cli: runtime.cli,
+	};
+	let at;
 	try {
-		replaceReceipt(sessionFile, {
-			startedAt: new Date().toISOString(),
-			estimateId,
-			...base,
-			cli: runtime.cli,
-		});
+		at = publishFinalReceipt(sessionFile, sessionId, identity, receipt);
 	} catch (err) {
 		loudError(
 			`could not write the session file ${sessionFile}: ${firstLine(String(err))}`,
 		);
-		removeReceipt(sessionFile);
+		logEvent({
+			event: "estimate_failed",
+			sessionId,
+			cli: runtime.cli,
+			estimateId,
+			reason: "receipt_write_failed",
+			stderr: firstLine(String(err)),
+		});
+		abandonClaim(sessionFile, sessionId, identity);
 		return;
 	}
 
@@ -1102,6 +1483,7 @@ async function startTurn(owner) {
 		cwd: owner.cwd,
 		lifecycleClient: owner.client,
 		cli: runtime.cli,
+		...(at === sessionFile ? {} : { receipt: "closing" }),
 	});
 }
 
@@ -1114,44 +1496,55 @@ async function handleStop(owner) {
 	}
 }
 
+/**
+ * What a Stop does with a receipt, judged on those bytes alone: "preserve"
+ * (nothing to record — the reason names why; the receipt is never touched),
+ * "remove" (a pending receipt whose estimate never came, older than the
+ * pending window) or "record".
+ */
+function stopVerdict(read, owner) {
+	if (read.status !== "ok") return { action: "preserve", reason: read.status };
+	const session = read.session;
+	if (!isOwner(session, owner)) return { action: "preserve", reason: "other_owner" };
+	const estimateId = typeof session.estimateId === "string" ? session.estimateId : "";
+	const startedMs = Date.parse(session.startedAt ?? "");
+	const ageMs = Date.now() - startedMs;
+	// The estimate for this session is still being made.
+	if (!estimateId && Number.isFinite(ageMs) && ageMs >= 0 && ageMs < PENDING_WINDOW_MS)
+		return { action: "preserve", reason: "pending" };
+	if (!estimateId) return { action: "remove", reason: "missing_estimate_id" };
+	return { action: "record", estimateId, startedMs };
+}
+
 async function stopTurn(owner) {
 	const sessionId = owner.sessionId;
 	const sessionFile = sessionFileFor(sessionId);
-	const receipt = readReceipt(sessionFile);
-	if (receipt.status === "missing") {
-		logEvent({ event: "stop_no_session", sessionId });
-		return;
-	}
-	if (receipt.status === "unreadable") {
-		// Fail-safe: never destroy what could not be read; a Start replaces it
-		// once it is older than the pending window.
-		logEvent({ event: "session_unreadable", sessionId });
-		return;
-	}
-	const session = receipt.session;
-	if (!isOwner(session, owner)) {
-		logEvent({
-			event: "skip_other_owner",
-			hookEvent: "Stop",
-			sessionId,
-			lifecycleClient: owner.client,
-		});
+	const read = readReceipt(sessionFile);
+	const readVerdict = stopVerdict(read, owner);
+	const leave = (event) => logEvent({ ...event, sessionId });
+	if (readVerdict.action === "preserve") {
+		if (readVerdict.reason === "unreadable") {
+			// Fail-safe: never destroy what could not be read; a Start replaces
+			// it once it is older than the pending window.
+			leave({ event: "session_unreadable" });
+		} else if (readVerdict.reason === "other_owner") {
+			leave({ event: "skip_other_owner", hookEvent: "Stop", lifecycleClient: owner.client });
+		} else if (readVerdict.reason === "pending") {
+			leave({ event: "stop_before_estimate" });
+		} else {
+			leave({ event: "stop_no_session" });
+		}
 		return;
 	}
 
-	const estimateId = typeof session.estimateId === "string" ? session.estimateId : "";
-	const ageMs = Date.now() - Date.parse(session.startedAt ?? "");
-	if (!estimateId && Number.isFinite(ageMs) && ageMs >= 0 && ageMs < PENDING_WINDOW_MS) {
-		// The estimate for this session is still being made.
-		logEvent({ event: "stop_before_estimate", sessionId });
-		return;
-	}
-
-	// Take the receipt before anything async: a duplicate Stop finds nothing.
+	// Take the receipt before anything else: a duplicate Stop finds nothing,
+	// and what happens next is decided on the taken bytes alone — never on
+	// the read above, which may describe a receipt another process has
+	// since replaced.
 	const closingFile = closingFileFor(sessionId);
 	const taken = takeReceipt(sessionFile, closingFile);
 	if (taken === "gone") {
-		logEvent({ event: "stop_no_session", sessionId });
+		leave({ event: "stop_no_session" });
 		return;
 	}
 	if (taken !== "taken") {
@@ -1160,13 +1553,36 @@ async function stopTurn(owner) {
 		return;
 	}
 
-	if (!estimateId) {
-		logEvent({ event: "session_skipped", sessionId, reason: "missing_estimate_id" });
+	const held = readReceipt(closingFile);
+	const heldVerdict = stopVerdict(held, owner);
+	const samePair =
+		heldVerdict.action === readVerdict.action &&
+		heldVerdict.estimateId === readVerdict.estimateId &&
+		heldVerdict.startedMs === readVerdict.startedMs;
+	if (heldVerdict.action === "preserve" || !samePair) {
+		// What was taken is not what was read: nothing is recorded from it.
+		// It goes back without replacing; when a newer turn already holds the
+		// slot it stays under this take's closing name, and the ledger names it.
+		const at = putBackReceipt(closingFile, sessionFile);
+		logTakeMismatch(
+			"Stop",
+			sessionId,
+			describeReceipt(read),
+			held,
+			heldVerdict.reason ?? "different_receipt",
+			putBackAction(at, sessionFile),
+			at,
+		);
+		return;
+	}
+	if (heldVerdict.action === "remove") {
+		leave({ event: "session_skipped", reason: "missing_estimate_id" });
 		removeReceipt(closingFile);
 		return;
 	}
 
-	const startedMs = Date.parse(session.startedAt ?? "");
+	// The taken bytes, which match the validated read.
+	const { estimateId, startedMs } = heldVerdict;
 	const elapsedHours = Number.isFinite(startedMs)
 		? (Date.now() - startedMs) / 3_600_000
 		: Number.NaN;
