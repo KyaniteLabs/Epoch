@@ -29,7 +29,18 @@
 //   takes the receipt by rename before it records, and the final receipt is
 //   renamed into place. Overlapping Starts yield one estimate, duplicate Stops
 //   one actual, and a receipt that cannot be read is never destroyed while it
-//   is young — it may be another process's write still in flight.
+//   is young — it may be another process's write still in flight. Every take
+//   gets its own closing name (closing-<id>-<taken-at>-<pid>-<rand>.json), so
+//   two Stops in flight never share a file; a Stop that fails puts its
+//   receipt back by hard link to the active name, never by replacing it, and
+//   when a newer turn already owns the slot the receipt stays under its
+//   closing name. A Stop that dies leaves that closing receipt behind; the
+//   next Start or Stop for the session reconciles it once the taking process
+//   is gone or the take is older than the closing window: record-actual is
+//   retried once, the CLI's one-actual rule turns a duplicate refusal into
+//   "already recorded", and any other failure keeps the receipt under a
+//   `closing_orphan` ledger line. No process renames onto or removes a
+//   receipt it did not create, except that reconciliation.
 //
 // Kimi hold:
 //   KIMI_NATIVE_CONTRACT_VERIFIED is a source constant set to false. While it
@@ -57,8 +68,11 @@
 //   file under dist/ hash to RUNTIME_PIN. dist/index.js imports 16 sibling
 //   chunks, so pinning index.js alone would leave code that runs unpinned.
 //   The package root, dist/ and every directory under it are trust-checked
-//   too, so no one else can swap a verified file before it executes; the
-//   current user is the trust boundary, as for the hook itself.
+//   too, and every directory above the root up to / must be owned by root or
+//   the current user and not group- or other-writable — a writable ancestor
+//   could rename the verified tree away before it executes — so no one else
+//   can swap a verified file; the current user is the trust boundary, as for
+//   the hook itself.
 //
 // Spawn: the CLI runs with cwd = its package root and an allow-listed
 // environment. No EPOCH_TELEMETRY* or EPOCH_TELEMETRY_SUBMIT_* variable
@@ -122,6 +136,11 @@ const DIR_MODE = 0o700;
 // A Start claims its slot before spending an estimate; a claim younger than
 // this without an estimateId belongs to a Start still in flight.
 const PENDING_WINDOW_MS = 5 * 60_000;
+// A Stop holds the receipt under a closing name while it records (the CLI is
+// capped at CLI_TIMEOUT_MS). A closing receipt younger than this whose taking
+// process is alive is a Stop in flight, never a leftover to reconcile.
+const CLOSING_WINDOW_MS = 5 * 60_000;
+const CLOSING_PREFIX = "closing-";
 
 // Kimi hold — see the header. Change only with a source-level decision backed
 // by a native Kimi canary (Security requirement D, card t_39b11886).
@@ -323,6 +342,27 @@ function trustProblem(path, kind) {
 }
 
 /**
+ * The same question for every directory above the package root up to /: each
+ * must be owned by root or the current user and not group/other-writable.
+ * Root-owned is fine here (/, /home, /usr/local), unlike the root itself,
+ * which must be the user's own; but a writable ancestor would let someone
+ * else rename the verified tree away between inspection and execution.
+ * Returns null when the whole chain passes, else the problem naming the
+ * ancestor. `root` must be a real path (symlinks resolved).
+ */
+function ancestorProblem(root) {
+	const self = typeof process.getuid === "function" ? process.getuid() : null;
+	for (let dir = dirname(root); ; dir = dirname(dir)) {
+		const st = statSync(dir);
+		if (!st.isDirectory()) return `not a directory: ${dir}`;
+		if (self !== null && st.uid !== 0 && st.uid !== self)
+			return `owned by another user (uid ${st.uid}): ${dir}`;
+		if ((st.mode & 0o022) !== 0) return `writable by group or others: ${dir}`;
+		if (dirname(dir) === dir) return null;
+	}
+}
+
+/**
  * Every regular file under root, keyed `<base>/<relative posix path>`. Each
  * directory is trust-checked too: a group-writable directory would let a file
  * be swapped in after verification and before execution.
@@ -362,6 +402,9 @@ function inspectRuntime(entry) {
 		// execution.
 		const rootProblem = trustProblem(root, "dir");
 		if (rootProblem) return { ok: false, reason: `${rootProblem}: ${root}` };
+		// And the chain above it, so the root cannot be renamed away.
+		const aboveProblem = ancestorProblem(root);
+		if (aboveProblem) return { ok: false, reason: `${aboveProblem} (an ancestor of the package root)` };
 		const manifestPath = join(root, "package.json");
 		const manifestProblem = trustProblem(manifestPath, "file");
 		if (manifestProblem)
@@ -566,11 +609,6 @@ function sessionFileFor(sessionId) {
 	return join(LOG_DIR, `active-${safeSessionId(sessionId)}.json`);
 }
 
-/** Where a Stop moves a receipt while it records, so a duplicate Stop cannot. */
-function closingFileFor(sessionId) {
-	return join(LOG_DIR, `closing-${safeSessionId(sessionId)}.json`);
-}
-
 function readReceipt(sessionFile) {
 	if (!existsSync(sessionFile)) return { status: "missing" };
 	try {
@@ -589,37 +627,46 @@ function readReceipt(sessionFile) {
 	}
 }
 
-function writeTempReceipt(sessionFile, receipt) {
+function writeTempReceipt(sessionFile, bytes) {
 	const temp = `${sessionFile}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
-	writeFileSync(temp, JSON.stringify(receipt, null, 2), { mode: FILE_MODE, flag: "wx" });
+	writeFileSync(temp, bytes, { mode: FILE_MODE, flag: "wx" });
 	chmodSync(temp, FILE_MODE);
 	return temp;
+}
+
+/** The errnos a filesystem without hard links answers to link(2). */
+function noHardLinks(err) {
+	return err?.code === "EPERM" || err?.code === "ENOTSUP" || err?.code === "EOPNOTSUPP";
 }
 
 /**
  * Create the receipt unless the slot is already taken. The content is written
  * to a private temp file and hard-linked into place, so the final path either
  * does not exist or holds a whole receipt, and two overlapping Starts agree on
- * one winner (EEXIST). True when this call created it.
+ * one winner (EEXIST). On a filesystem without hard links the final name is
+ * created exclusively (O_EXCL) from the same bytes instead: still one winner,
+ * though a reader may catch a torn file for an instant — that is the
+ * unreadable path, which never destroys a young receipt. True when this call
+ * created it.
  */
 function claimReceipt(sessionFile, receipt) {
 	ensureStateDir();
-	const temp = writeTempReceipt(sessionFile, receipt);
+	const bytes = JSON.stringify(receipt, null, 2);
+	const temp = writeTempReceipt(sessionFile, bytes);
 	try {
 		linkSync(temp, sessionFile);
 		return true;
 	} catch (err) {
 		if (err?.code === "EEXIST") return false;
-		if (
-			err?.code === "EPERM" ||
-			err?.code === "ENOTSUP" ||
-			err?.code === "EOPNOTSUPP"
-		) {
-			// No hard links on this filesystem: atomic, but not exclusive.
-			renameSync(temp, sessionFile);
+		if (!noHardLinks(err)) throw err;
+		try {
+			writeFileSync(sessionFile, bytes, { flag: "wx", mode: FILE_MODE });
+			chmodSync(sessionFile, FILE_MODE);
 			return true;
+		} catch (createErr) {
+			if (createErr?.code === "EEXIST") return false;
+			throw createErr;
 		}
-		throw err;
 	} finally {
 		try {
 			unlinkSync(temp);
@@ -632,7 +679,7 @@ function claimReceipt(sessionFile, receipt) {
 /** Replace the receipt atomically; a reader sees the old or the new whole file. */
 function replaceReceipt(sessionFile, receipt) {
 	ensureStateDir();
-	const temp = writeTempReceipt(sessionFile, receipt);
+	const temp = writeTempReceipt(sessionFile, JSON.stringify(receipt, null, 2));
 	try {
 		renameSync(temp, sessionFile);
 	} catch (err) {
@@ -654,8 +701,39 @@ function removeReceipt(sessionFile) {
 }
 
 /**
- * A Stop takes the receipt by renaming it (atomic), so a duplicate Stop finds
- * nothing left to record. "taken", "gone", or the errno that stopped it.
+ * Where a Stop moves the receipt while it records. The name is unique to the
+ * take — closing-<id>-<taken-at-ms>-<pid>-<rand>.json — so two Stops in flight
+ * for one session never share a file, and the name itself says when the take
+ * happened and which process holds it.
+ */
+function closingFileFor(sessionId) {
+	const stamp = `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+	return join(LOG_DIR, `${CLOSING_PREFIX}${safeSessionId(sessionId)}-${stamp}.json`);
+}
+
+/**
+ * { sessionId, takenAt, pid } read back from a closing name, or null when the
+ * name is not one. The id may contain "-"; the three trailing fields cannot
+ * (digits, digits, base36), so they are read from the end.
+ */
+function parseClosingName(name) {
+	if (!name.startsWith(CLOSING_PREFIX) || !name.endsWith(".json")) return null;
+	const parts = name.slice(CLOSING_PREFIX.length, -".json".length).split("-");
+	if (parts.length < 4) return null;
+	const [stamp, pid, rand] = parts.slice(-3);
+	if (!/^\d+$/.test(stamp) || !/^\d+$/.test(pid) || !/^[0-9a-z]+$/.test(rand))
+		return null;
+	return {
+		sessionId: parts.slice(0, -3).join("-"),
+		takenAt: Number(stamp),
+		pid: Number(pid),
+	};
+}
+
+/**
+ * A Stop takes the receipt by renaming it to a name unique to this take
+ * (atomic), so a duplicate Stop finds nothing left to record and two Stops in
+ * flight never share a file. "taken", "gone", or the errno that stopped it.
  */
 function takeReceipt(sessionFile, closingFile) {
 	try {
@@ -668,16 +746,168 @@ function takeReceipt(sessionFile, closingFile) {
 
 /**
  * Put a taken receipt back after a failure so a later Stop can retry the same
- * pair — unless a new turn has claimed the slot meanwhile, in which case it
- * stays under its closing name for reconciliation. Returns where it now lives.
+ * pair — without replacing anything. The closing name is hard-linked to the
+ * active name: EEXIST means a newer turn owns the slot, and the receipt then
+ * stays under its closing name for reconciliation. On a filesystem without
+ * hard links the closing bytes are exclusive-created at the active name
+ * instead. Either way this take's own closing name is dropped once the
+ * receipt lives at the active name again. Returns where it now lives.
  */
 function putBackReceipt(closingFile, sessionFile) {
-	if (existsSync(sessionFile)) return closingFile;
+	let restored = false;
 	try {
-		renameSync(closingFile, sessionFile);
-		return sessionFile;
-	} catch {
-		return closingFile;
+		linkSync(closingFile, sessionFile);
+		restored = true;
+	} catch (err) {
+		if (err?.code === "EEXIST") return closingFile;
+		if (noHardLinks(err)) {
+			try {
+				writeFileSync(sessionFile, readFileSync(closingFile), { flag: "wx", mode: FILE_MODE });
+				restored = true;
+			} catch {
+				return closingFile;
+			}
+		}
+	}
+	if (!restored) return closingFile;
+	removeReceipt(closingFile);
+	return sessionFile;
+}
+
+/** Whether a process with this pid exists, ours or another user's. */
+function processAlive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return err?.code === "EPERM";
+	}
+}
+
+/**
+ * The CLI's one-actual rule (src/dispatcher/tool-registry.ts): a second actual
+ * for an estimate is refused with this sentence naming the estimate, so such
+ * a refusal means the actual is already recorded.
+ */
+function duplicateRefusal(text, estimateId) {
+	return (
+		estimateId !== "" &&
+		text.includes(estimateId) &&
+		text.includes("already exists") &&
+		text.includes("Each estimate can only have one actual")
+	);
+}
+
+/**
+ * Closing receipts a dead Stop left for this session. One is a leftover once
+ * its taking process is gone or the take is older than the closing window; a
+ * young one with a live process is a Stop in flight and is not touched. Each
+ * leftover owned by this event's triple is reconciled once: record-actual is
+ * retried with the hours the taking Stop would have recorded (taken-at minus
+ * started-at); a duplicate refusal is "already recorded" (the receipt is
+ * removed and the ledger says so); any other failure keeps the receipt under
+ * a `closing_orphan` line. Nothing here raises.
+ */
+async function reconcileClosingReceipts(owner) {
+	try {
+		if (!existsSync(LOG_DIR)) return;
+		const leftovers = [];
+		for (const name of readdirSync(LOG_DIR).sort()) {
+			const taken = parseClosingName(name);
+			if (!taken || taken.sessionId !== safeSessionId(owner.sessionId)) continue;
+			const ageMs = Date.now() - taken.takenAt;
+			const inFlight =
+				Number.isFinite(ageMs) && ageMs < CLOSING_WINDOW_MS && processAlive(taken.pid);
+			if (!inFlight) leftovers.push({ path: join(LOG_DIR, name), taken });
+		}
+		if (leftovers.length === 0) return;
+		const runtime = resolveEpochRuntime();
+		for (const { path, taken } of leftovers) {
+			const orphan = (detail) =>
+				logEvent({ event: "closing_orphan", sessionId: owner.sessionId, path, ...detail });
+			const receipt = readReceipt(path);
+			if (receipt.status === "missing") continue;
+			if (receipt.status === "unreadable") {
+				orphan({ reason: "unreadable" });
+				continue;
+			}
+			const session = receipt.session;
+			const estimateId = typeof session.estimateId === "string" ? session.estimateId : "";
+			if (!isOwner(session, owner)) {
+				orphan({ reason: "other_owner", estimateId });
+				continue;
+			}
+			if (!estimateId) {
+				logEvent({
+					event: "session_skipped",
+					sessionId: owner.sessionId,
+					reason: "missing_estimate_id",
+					closing: path,
+				});
+				removeReceipt(path);
+				continue;
+			}
+			const startedMs = Date.parse(session.startedAt ?? "");
+			const elapsedHours = (taken.takenAt - startedMs) / 3_600_000;
+			if (!Number.isFinite(elapsedHours)) {
+				orphan({ reason: "unreadable_started_at", estimateId });
+				continue;
+			}
+			if (elapsedHours < MIN_ACTUAL_HOURS) {
+				logEvent({
+					event: "session_skipped",
+					sessionId: owner.sessionId,
+					reason: "below_minimum_actual",
+					estimateId,
+					closing: path,
+				});
+				removeReceipt(path);
+				continue;
+			}
+			if (!runtime.ok) {
+				orphan({ reason: "runtime_unavailable", estimateId });
+				continue;
+			}
+			const actualHours = Math.round(elapsedHours * 100) / 100;
+			const result = await runEpoch(runtime, [
+				"record-actual",
+				"--estimate-id",
+				estimateId,
+				"--actual-hours",
+				String(actualHours),
+				"--format",
+				"json",
+			]);
+			if (result.exitCode === 0) {
+				logEvent({
+					event: "closing_reconciled",
+					sessionId: owner.sessionId,
+					estimateId,
+					elapsedHours: actualHours,
+					takenAt: new Date(taken.takenAt).toISOString(),
+					path,
+				});
+				removeReceipt(path);
+				continue;
+			}
+			if (duplicateRefusal(`${result.stderr}\n${result.stdout}`, estimateId)) {
+				logEvent({ event: "closing_recorded_already", sessionId: owner.sessionId, estimateId, path });
+				removeReceipt(path);
+				continue;
+			}
+			orphan({
+				reason: "record_actual_failed",
+				estimateId,
+				exitCode: result.exitCode,
+				stderr: firstLine(result.stderr || result.stdout),
+			});
+		}
+	} catch (err) {
+		logEvent({
+			event: "closing_orphan",
+			reason: "unexpected_error",
+			detail: firstLine(String(err)),
+		});
 	}
 }
 
@@ -705,7 +935,16 @@ async function runCheck(runtime) {
 	console.log(`${runtime.cli} ${version}`);
 }
 
-async function handleUserPromptSubmit(payload, owner) {
+/** Start: spend the estimate, then reconcile any closing receipt a dead Stop left. */
+async function handleUserPromptSubmit(owner) {
+	try {
+		await startTurn(owner);
+	} finally {
+		await reconcileClosingReceipts(owner);
+	}
+}
+
+async function startTurn(owner) {
 	const sessionId = owner.sessionId;
 	const sessionFile = sessionFileFor(sessionId);
 	const ttlHours = envNumber("EPOCH_LIFECYCLE_SESSION_TTL_HOURS", 12);
@@ -866,7 +1105,16 @@ async function handleUserPromptSubmit(payload, owner) {
 	});
 }
 
-async function handleStop(payload, owner) {
+/** Stop: record the turn, then reconcile any closing receipt a dead Stop left. */
+async function handleStop(owner) {
+	try {
+		await stopTurn(owner);
+	} finally {
+		await reconcileClosingReceipts(owner);
+	}
+}
+
+async function stopTurn(owner) {
 	const sessionId = owner.sessionId;
 	const sessionFile = sessionFileFor(sessionId);
 	const receipt = readReceipt(sessionFile);
@@ -942,7 +1190,8 @@ async function handleStop(payload, owner) {
 	if (!runtime.ok) {
 		const at = putBackReceipt(closingFile, sessionFile);
 		reportRuntimeFailure(runtime, sessionId);
-		if (at !== sessionFile) logEvent({ event: "receipt_orphaned", sessionId, path: at });
+		if (at !== sessionFile)
+			logEvent({ event: "receipt_orphaned", sessionId, estimateId, path: at });
 		return;
 	}
 
@@ -971,7 +1220,10 @@ async function handleStop(payload, owner) {
 			stderr: detail,
 			receipt: at === sessionFile ? "restored" : "closing",
 		});
-		// Keep the receipt: the next Stop may retry the same pair.
+		if (at !== sessionFile)
+			logEvent({ event: "receipt_orphaned", sessionId, estimateId, path: at });
+		// The receipt stays: restored, the next Stop retries the same pair;
+		// orphaned under its closing name, the next event reconciles it.
 		return;
 	}
 
@@ -1041,10 +1293,10 @@ async function main() {
 	}
 
 	if (eventName === "UserPromptSubmit") {
-		await handleUserPromptSubmit(payload, owner);
+		await handleUserPromptSubmit(owner);
 		return;
 	}
-	await handleStop(payload, owner);
+	await handleStop(owner);
 }
 
 main().catch((err) => {

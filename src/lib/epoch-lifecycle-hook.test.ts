@@ -9,13 +9,16 @@ import {
 	mkdtempSync,
 	readFileSync,
 	readdirSync,
+	realpathSync,
 	rmSync,
+	rmdirSync,
+	statSync,
 	symlinkSync,
 	unlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -58,10 +61,57 @@ interface RuntimePin {
 
 const tempRoots: string[] = [];
 
+/**
+ * The hook refuses a runtime whose every ancestor up to / is not owned by
+ * root or the current user and not group/other-writable (Security round 2,
+ * R4). Linux /tmp is 1777 — and test-setup.ts puts the hermetic HOME there —
+ * and a checkout's own directories may be group-writable under umask 002, so
+ * fixtures live under the first base whose chain is clean; when none is, the
+ * failure names the ancestor rather than skipping. The dedicated base sits in
+ * the account's home (os.userInfo, not the overridden $HOME), is created 0755
+ * and removed when empty.
+ */
+const DEDICATED_BASE = join(userInfo().homedir, ".epoch-hook-tests");
+const TEMP_BASE = (() => {
+	const self = process.getuid?.();
+	const ancestorProblem = (dir: string): string | null => {
+		for (let d = dir; ; d = dirname(d)) {
+			const st = statSync(d);
+			if (self !== undefined && st.uid !== 0 && st.uid !== self)
+				return `owned by uid ${st.uid}: ${d}`;
+			if ((st.mode & 0o022) !== 0) return `writable by group or others: ${d}`;
+			if (dirname(d) === d) return null;
+		}
+	};
+	const problems: string[] = [];
+	for (const candidate of [tmpdir(), DEDICATED_BASE]) {
+		try {
+			mkdirSync(candidate, { recursive: true });
+			// Only the directory this file created is chmodded.
+			if (candidate === DEDICATED_BASE) chmodSync(candidate, 0o755);
+			const real = realpathSync(candidate);
+			const problem = ancestorProblem(real);
+			if (!problem) return real;
+			problems.push(`${real}: ${problem}`);
+		} catch (err) {
+			problems.push(`${candidate}: ${String(err)}`);
+		}
+	}
+	throw new Error(`no temp base with a clean ancestor chain: ${problems.join("; ")}`);
+})();
+
 function tempRoot(prefix: string): string {
-	const root = mkdtempSync(join(tmpdir(), prefix));
+	const root = mkdtempSync(join(TEMP_BASE, prefix));
+	chmodSync(root, 0o755);
 	tempRoots.push(root);
 	return root;
+}
+
+/** mkdir -p, with every level below the temp base at 0755 (a runtime ancestor). */
+function mkdirTrusted(dir: string): void {
+	mkdirSync(dir, { recursive: true });
+	for (let d = dir; d !== TEMP_BASE && d.startsWith(TEMP_BASE); d = dirname(d))
+		chmodSync(d, 0o755);
 }
 
 function sha256(path: string): string {
@@ -113,22 +163,33 @@ function runHook(
 
 function writeTrusted(path: string, content: string, mode = 0o644): void {
 	// Directories too: under umask 002 a fresh directory is 0775, which the
-	// hook's custody check refuses, as it refuses 0664 files.
-	mkdirSync(dirname(path), { recursive: true });
-	chmodSync(dirname(path), 0o755);
+	// hook's custody check refuses, as it refuses 0664 files — and (R4) every
+	// ancestor of the package root up to / must be clean as well.
+	mkdirTrusted(dirname(path));
 	writeFileSync(path, content);
 	chmodSync(path, mode);
 }
 
+const CLAIM_LINK = "linkSync(temp, sessionFile);";
+const PUTBACK_LINK = "linkSync(closingFile, sessionFile);";
+const NO_HARD_LINKS_THROW =
+	'throw Object.assign(new Error("fixture: filesystem without hard links"), { code: "EPERM" });';
+
 /**
  * A copy of the hook, optionally with the Kimi hold lifted (the qualification's
- * future-contract fixture) and/or the runtime pin replaced by a fixture pin.
- * Each substitution must actually change the text, so a renamed constant or a
- * dropped pin block fails here instead of silently testing the wrong hook.
+ * future-contract fixture), the runtime pin replaced by a fixture pin, and/or
+ * a hard-link call made to fail the way a filesystem without hard links
+ * answers it (EPERM). Each substitution must actually change the text, so a
+ * renamed constant or a dropped pin block fails here instead of silently
+ * testing the wrong hook.
  */
 function writeHook(
 	dir: string,
-	options: { liftKimiHold?: boolean; pin?: RuntimePin } = {},
+	options: {
+		liftKimiHold?: boolean;
+		pin?: RuntimePin;
+		noHardLinks?: "claim" | "put-back" | "all";
+	} = {},
 ): string {
 	mkdirSync(dir, { recursive: true });
 	let source = HOOK_SOURCE;
@@ -143,8 +204,20 @@ function writeHook(
 		expect(source).toMatch(PIN_BLOCK);
 		source = source.replace(
 			PIN_BLOCK,
-			`/* runtime-pin:begin */${JSON.stringify(options.pin, null, "\t")}/* runtime-pin:end */`,
+			`/* runtime-pin:begin */${JSON.stringify(options.pin, null, "	")}/* runtime-pin:end */`,
 		);
+	}
+	if (options.noHardLinks) {
+		const lines =
+			options.noHardLinks === "claim"
+				? [CLAIM_LINK]
+				: options.noHardLinks === "put-back"
+					? [PUTBACK_LINK]
+					: [CLAIM_LINK, PUTBACK_LINK];
+		for (const line of lines) {
+			expect(source.split(line)).toHaveLength(2);
+			source = source.replace(line, NO_HARD_LINKS_THROW);
+		}
 	}
 	const hookPath = join(dir, "epoch-lifecycle-hook.mjs");
 	writeFileSync(hookPath, source);
@@ -185,21 +258,59 @@ function installStubRuntime(
 		pertDelayMs?: number;
 		recordDelayMs?: number;
 		recordExit?: number;
+		/** pert-estimate answers synthetic-id-1, -2, … instead of one fixed id. */
+		distinctEstimateIds?: boolean;
+		/** record-actual exits with this code on its first call only. */
+		recordExitOnce?: number;
+		/**
+		 * The real CLI's one-actual rule: a second actual for an estimate is
+		 * refused with exit 2 and the sentence from tool-registry.ts.
+		 */
+		oneActualRule?: boolean;
 	} = {},
 ): void {
+	const distinct = Boolean(options.distinctEstimateIds);
+	const exit = Number(options.recordExit ?? 0);
+	const exitOnce = Number(options.recordExitOnce ?? 0);
+	const oneActual = Boolean(options.oneActualRule);
 	const cli = [
 		'const fs = require("node:fs");',
+		'const path = require("node:path");',
 		"const args = process.argv.slice(2);",
 		'const seen = Object.keys(process.env)',
 		'	.filter((k) => k.startsWith("EPOCH_") || k === "HOME" || k === "PATH")',
 		"	.sort();",
-		`fs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify({ args, env: seen, cwd: process.cwd() }) + "\\n");`,
+		`const callsPath = ${JSON.stringify(callsPath)};`,
+		'const recordedPath = path.join(path.dirname(callsPath), "recorded.txt");',
+		'fs.appendFileSync(callsPath, JSON.stringify({ args, env: seen, cwd: process.cwd() }) + "\\n");',
+		"// Calls logged before this one; this call is already logged above.",
+		'const prior = (name) =>',
+		'	fs.readFileSync(callsPath, "utf8")',
+		'		.split("\\n")',
+		'		.filter((line) => line.includes(JSON.stringify(name))).length - 1;',
 		"const answer = () => {",
-		'if (args[0] === "pert-estimate")',
-		'	process.stdout.write(JSON.stringify({ data: { feedbackRef: "synthetic-id", expected: 1 } }) + "\\n");',
-		'if (args[0] === "--version")',
-		`	process.stdout.write(${JSON.stringify(`${options.versionOutput ?? STUB_VERSION}\n`)});`,
-		`if (args[0] === "record-actual" && ${Number(options.recordExit ?? 0)} !== 0) process.exit(${Number(options.recordExit ?? 0)});`,
+		'	if (args[0] === "pert-estimate") {',
+		`		const id = ${distinct ? '`synthetic-id-${prior("pert-estimate") + 1}`' : '"synthetic-id"'};`,
+		'		process.stdout.write(JSON.stringify({ data: { feedbackRef: id, expected: 1 } }) + "\\n");',
+		"	}",
+		'	if (args[0] === "--version")',
+		`		process.stdout.write(${JSON.stringify(`${options.versionOutput ?? STUB_VERSION}\n`)});`,
+		'	if (args[0] === "record-actual") {',
+		'		const id = args[args.indexOf("--estimate-id") + 1];',
+		`		if (${exit} !== 0) process.exit(${exit});`,
+		`		if (${exitOnce} !== 0 && prior("record-actual") === 0) process.exit(${exitOnce});`,
+		`		if (${oneActual}) {`,
+		'			const recorded = fs.existsSync(recordedPath)',
+		'				? fs.readFileSync(recordedPath, "utf8").split("\\n")',
+		'				: [];',
+		"			if (recorded.includes(id)) {",
+		'				process.stderr.write(JSON.stringify({ ok: false, error: { isError: true, message: "An actual for estimate " + id + " already exists. Each estimate can only have one actual." } }) + "\\n");',
+		"				process.exit(2);",
+		"			}",
+		'			fs.appendFileSync(recordedPath, id + "\\n");',
+		"		}",
+		'		process.stdout.write(JSON.stringify({ ok: true, data: { recorded: true } }) + "\\n");',
+		"	}",
 		"};",
 		`const delay = args[0] === "pert-estimate" ? ${Number(options.pertDelayMs ?? 0)} : args[0] === "record-actual" ? ${Number(options.recordDelayMs ?? 0)} : 0;`,
 		"if (delay > 0) setTimeout(answer, delay); else answer();",
@@ -226,8 +337,7 @@ function installStubRuntime(
  * linked so the CLI finds its supplementary data the way an install does.
  */
 function installRealRuntime(root: string): void {
-	mkdirSync(root, { recursive: true });
-	chmodSync(root, 0o755);
+	mkdirTrusted(root);
 	cpSync(join(REPO_ROOT, "dist"), join(root, "dist"), { recursive: true });
 	for (const entry of readdirSync(join(root, "dist"))) {
 		chmodSync(join(root, "dist", entry), 0o644);
@@ -414,6 +524,13 @@ beforeAll(() => {
 afterAll(() => {
 	for (const root of tempRoots.splice(0)) {
 		rmSync(root, { recursive: true, force: true });
+	}
+	if (TEMP_BASE === DEDICATED_BASE) {
+		try {
+			rmdirSync(TEMP_BASE);
+		} catch {
+			/* left non-empty by an earlier run; harmless */
+		}
 	}
 });
 
@@ -700,7 +817,7 @@ describe("runtime pin", () => {
 		expect(calls(fx.callsPath)).toHaveLength(0);
 
 		rmSync(other, { recursive: true, force: true });
-		mkdirSync(dirname(other), { recursive: true });
+		mkdirTrusted(dirname(other));
 		symlinkSync(fx.stubRoot, other, "dir");
 		const deduped = runHook(fx.hookPath, fx.env, kimiPrompt("s1", fx.home));
 		expect(deduped.status, deduped.stderr).toBe(0);
@@ -1021,7 +1138,7 @@ describe("qualified fixture groups from t_39b11886", () => {
 
 	it("test_dedup_symlink_default_candidates", () => {
 		const fx = runtimeFixture();
-		mkdirSync(join(fx.home, "workspaces", "kyanite-labs"), { recursive: true });
+		mkdirTrusted(join(fx.home, "workspaces", "kyanite-labs"));
 		symlinkSync(fx.stubRoot, join(fx.home, "workspaces", "kyanite-labs", "Epoch"), "dir");
 		const result = runHook(fx.hookPath, fx.env, kimiPrompt("synthetic-session", fx.home));
 		expect(result.status, result.stderr).toBe(0);
@@ -1067,26 +1184,58 @@ describe("qualified fixture groups from t_39b11886", () => {
 // verification and execution.
 // ---------------------------------------------------------------------------
 describe("concurrency, atomicity and custody", () => {
-	function spawnHook(hookPath: string, env: NodeJS.ProcessEnv, payload: Payload) {
-		return new Promise<{ status: number | null; stderr: string }>((resolve) => {
-			const child = spawn(process.execPath, [hookPath], { env, stdio: ["pipe", "pipe", "pipe"] });
-			let stderr = "";
-			child.stderr.setEncoding("utf8");
-			child.stderr.on("data", (chunk: string) => {
-				stderr += chunk;
-			});
-			child.on("close", (status) => resolve({ status, stderr }));
-			child.stdin.end(JSON.stringify(payload));
-		});
+	const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+	/** Poll until `ready()` returns a truthy value; names `what` on timeout. */
+	async function waitFor<T>(ready: () => T | undefined | null | false, what: string, timeoutMs = 10_000): Promise<T> {
+		const deadline = Date.now() + timeoutMs;
+		for (;;) {
+			const value = ready();
+			if (value) return value as T;
+			if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+			await sleep(20);
+		}
 	}
 
-	function raceFixture(options: Parameters<typeof installStubRuntime>[2] = {}) {
+	/**
+	 * The hook as a live process: `child` to signal, `done` when it has exited.
+	 * With `hold`, stdin stays open until `release()` so several hooks can be
+	 * started first and then set off within a millisecond of each other.
+	 */
+	function startHook(
+		hookPath: string,
+		env: NodeJS.ProcessEnv,
+		payload: Payload,
+		options: { hold?: boolean } = {},
+	) {
+		const child = spawn(process.execPath, [hookPath], { env, stdio: ["pipe", "pipe", "pipe"] });
+		let stderr = "";
+		child.stderr.setEncoding("utf8");
+		child.stderr.on("data", (chunk: string) => {
+			stderr += chunk;
+		});
+		const done = new Promise<{ status: number | null; stderr: string }>((resolve) => {
+			child.on("close", (status) => resolve({ status, stderr }));
+		});
+		const release = () => child.stdin.end(JSON.stringify(payload));
+		if (!options.hold) release();
+		return { child, done, release };
+	}
+
+	function spawnHook(hookPath: string, env: NodeJS.ProcessEnv, payload: Payload) {
+		return startHook(hookPath, env, payload).done;
+	}
+
+	function raceFixture(
+		options: Parameters<typeof installStubRuntime>[2] = {},
+		hookOptions: Parameters<typeof writeHook>[1] = {},
+	) {
 		const home = tempRoot("epoch-hook-race-");
 		const dataDir = join(home, "data");
 		const callsPath = join(home, "calls.jsonl");
 		const stubRoot = join(home, "pkg");
 		installStubRuntime(stubRoot, callsPath, options);
-		const hookPath = writeHook(join(home, "hook"), { pin: pinFor(stubRoot) });
+		const hookPath = writeHook(join(home, "hook"), { pin: pinFor(stubRoot), ...hookOptions });
 		const env = hookEnv(home, dataDir);
 		env["EPOCH_BIN"] = join(stubRoot, "dist", "index.js");
 		return { home, dataDir, callsPath, stubRoot, hookPath, env, log: join(dataDir, "agent-lifecycle.log") };
@@ -1094,6 +1243,10 @@ describe("concurrency, atomicity and custody", () => {
 
 	const receiptNames = (dataDir: string) =>
 		readdirSync(join(dataDir, "agent-lifecycle")).sort();
+	const closingNames = (dataDir: string) =>
+		receiptNames(dataDir).filter((name) => name.startsWith("closing-"));
+	const closingReceipt = (dataDir: string, name: string): Payload =>
+		JSON.parse(readFileSync(join(dataDir, "agent-lifecycle", name), "utf8")) as Payload;
 
 	it("two overlapping Starts for one session produce one estimate and one whole receipt", async () => {
 		const fx = raceFixture({ pertDelayMs: 400 });
@@ -1213,17 +1366,335 @@ describe("concurrency, atomicity and custody", () => {
 		const fx = raceFixture({ recordExit: 0 });
 		installStubRuntime(fx.stubRoot, fx.callsPath, { versionOutput: STUB_VERSION });
 		// pert-estimate answers without a feedbackRef
+		const stub = readFileSync(join(fx.stubRoot, "dist", "index.js"), "utf8");
+		expect(stub).toContain("feedbackRef: id, expected: 1");
 		writeTrusted(
 			join(fx.stubRoot, "dist", "index.js"),
-			readFileSync(join(fx.stubRoot, "dist", "index.js"), "utf8").replace(
-				'feedbackRef: "synthetic-id", expected: 1',
-				"expected: 1",
-			),
+			stub.replace("feedbackRef: id, expected: 1", "expected: 1"),
 		);
 		const hookPath = writeHook(join(fx.home, "hook"), { pin: pinFor(fx.stubRoot) });
 		const result = runHook(hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
 		expect(result.status).toBe(0);
 		expect(lastEvent(readJsonl(fx.log))["event"]).toBe("estimate_failed");
 		expect(receiptNames(fx.dataDir)).toEqual([]);
+	});
+
+	// -------------------------------------------------------------------------
+	// Security round 2 at cc633e90 (PR review 6463662035), four defects each
+	// reproduced on those bytes: R1 the claim fallback lost exclusivity without
+	// hard links; R2 one fixed closing name plus replacing renames let adjacent
+	// turns overwrite each other's receipts; R3 a Stop killed mid-record left
+	// its receipt forever; R4 the directories above the package root were not
+	// checked. Product's ruling (08:14): fix all four, ancestors to /.
+	// -------------------------------------------------------------------------
+	describe("Security round 2 at cc633e90 (R1–R4)", () => {
+		/** A pid that no longer exists: a child this process has already reaped. */
+		const deadPid = () =>
+			spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid as number;
+
+		/** A closing receipt exactly as a dead Stop leaves it, under a take name. */
+		function craftClosing(
+			dataDir: string,
+			sessionId: string,
+			receipt: Payload,
+			taken: { pid: number; takenAt: number },
+		): string {
+			mkdirSync(join(dataDir, "agent-lifecycle"), { recursive: true });
+			const name = `closing-${sessionId}-${taken.takenAt}-${taken.pid}-fixture.json`;
+			writeFileSync(join(dataDir, "agent-lifecycle", name), JSON.stringify(receipt, null, 2), {
+				mode: 0o600,
+			});
+			return name;
+		}
+
+		const receiptOwnedBy = (cwd: string, startedAt: string): Payload => ({
+			estimateId: "fixture-leftover",
+			sessionId: "s1",
+			cwd,
+			startedAt,
+			lifecycleClient: "codex",
+		});
+
+		const recordedIds = (callsPath: string) =>
+			calls(callsPath)
+				.filter((call) => call.args[0] === "record-actual")
+				.map((call) => call.args[call.args.indexOf("--estimate-id") + 1]);
+
+		it("R1: without hard links the claim stays exclusive — eight Starts released together yield one estimate, three rounds (hard-link control alongside)", async () => {
+			for (const noHardLinks of [true, false]) {
+				const path = noHardLinks ? "exclusive-create path" : "hard-link path";
+				for (let round = 1; round <= 3; round++) {
+					const fx = raceFixture({ pertDelayMs: 300 }, noHardLinks ? { noHardLinks: "claim" } : {});
+					// Boot eight hooks held at stdin, then set them off within a
+					// millisecond of each other: all but one must find the slot taken.
+					const racers = Array.from({ length: 8 }, () =>
+						startHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home), { hold: true }),
+					);
+					await sleep(500);
+					for (const racer of racers) racer.release();
+					const results = await Promise.all(racers.map((racer) => racer.done));
+					const label = `${path}, round ${round}`;
+					expect(
+						results.map((r) => r.status).every((status) => status === 0),
+						`${label}: ${results.map((r) => r.stderr).join("\n")}`,
+					).toBe(true);
+					expect(calls(fx.callsPath).map((call) => call.args[0]), label).toEqual(["pert-estimate"]);
+					expect(receiptNames(fx.dataDir), label).toEqual(["active-s1.json"]);
+					expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"], label).toBe("synthetic-id");
+					const events = readJsonl(fx.log).map((event) => event["event"]);
+					expect(events.filter((name) => name === "session_started"), label).toHaveLength(1);
+					// The seven losers yield without spending anything: they saw the
+					// pending claim, or a torn file on the exclusive-create path, and
+					// left it alone.
+					const allowed = ["session_started", "session_unreadable", "skip_pending_session"];
+					expect([...new Set(events)].filter((name) => !allowed.includes(name as string)), label).toEqual([]);
+				}
+			}
+		}, 30_000);
+
+		it("R1/R2: without hard links a failed record-actual still puts the receipt back, exclusively", () => {
+			const fx = raceFixture({ recordExit: 2 }, { noHardLinks: "all" });
+			writeReceipt(fx.dataDir, "s1", {
+				estimateId: "fixture-not-real",
+				sessionId: "s1",
+				cwd: fx.home,
+				startedAt: new Date(Date.now() - 3_600_000).toISOString(),
+				lifecycleClient: "codex",
+			});
+			const failed = runHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+			expect(failed.status, failed.stderr).toBe(0);
+			expect(readJsonl(fx.log).map((event) => event["event"])).toEqual(["record_actual_failed"]);
+			expect(lastEvent(readJsonl(fx.log))["receipt"]).toBe("restored");
+			expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]);
+			expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("fixture-not-real");
+		});
+
+		it("R2: adjacent turns with a record in flight — each receipt taken under its own closing name and recorded once", async () => {
+			const fx = raceFixture({ recordDelayMs: 1500, distinctEstimateIds: true });
+			runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			ageReceipt(fx.dataDir, "s1", 1);
+			const stop1 = startHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+			// Turn N's record is in flight; its receipt sits under a closing name.
+			const taken = await waitFor(() => {
+				const names = closingNames(fx.dataDir);
+				return names.length === 1 && names;
+			}, "turn N's take");
+			expect(receiptNames(fx.dataDir)).toEqual(taken);
+			runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("synthetic-id-2");
+			ageReceipt(fx.dataDir, "s1", 1);
+			const stop2 = startHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+			// Two records in flight under two distinct names: neither Stop can
+			// take, overwrite or remove the other's receipt.
+			const both = await waitFor(() => {
+				const names = closingNames(fx.dataDir);
+				return names.length === 2 && names;
+			}, "both takes");
+			expect(both[0]).toBe(taken[0]);
+			const [first, second] = await Promise.all([stop1.done, stop2.done]);
+			expect([first.status, second.status]).toEqual([0, 0]);
+			expect(recordedIds(fx.callsPath).sort()).toEqual(["synthetic-id-1", "synthetic-id-2"]);
+			const events = readJsonl(fx.log).map((event) => event["event"]);
+			expect(events.filter((name) => name === "session_recorded")).toHaveLength(2);
+			expect(events).not.toContain("record_actual_failed");
+			expect(events).not.toContain("receipt_orphaned");
+			expect(events).not.toContain("closing_orphan");
+			expect(receiptNames(fx.dataDir)).toEqual([]);
+		}, 30_000);
+
+		it("R2/R3: the earlier record fails while a newer turn owns the slot — the receipt is orphaned under its own name, then reconciled", async () => {
+			const fx = raceFixture({ recordDelayMs: 1500, distinctEstimateIds: true, recordExitOnce: 2 });
+			runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			ageReceipt(fx.dataDir, "s1", 1);
+			const stop1 = startHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+			await waitFor(() => closingNames(fx.dataDir).length === 1, "turn N's take");
+			runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("synthetic-id-2");
+			ageReceipt(fx.dataDir, "s1", 1);
+			// Turn N's record fails; its put-back finds the slot taken.
+			const first = await stop1.done;
+			expect(first.status).toBe(0);
+			const closing = closingNames(fx.dataDir);
+			expect(closing).toHaveLength(1);
+			expect(closingReceipt(fx.dataDir, closing[0] as string)["estimateId"]).toBe("synthetic-id-1");
+			expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("synthetic-id-2");
+			let events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"])).toEqual([
+				"session_started",
+				"session_started",
+				"record_actual_failed",
+				"receipt_orphaned",
+			]);
+			expect(events[3]?.["estimateId"]).toBe("synthetic-id-1");
+			expect(events[3]?.["path"]).toBe(join(fx.dataDir, "agent-lifecycle", closing[0] as string));
+
+			// The next Stop records its own turn, then — N's taker is gone —
+			// retries N's actual once and clears the leftover.
+			const second = await spawnHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+			expect(second.status, second.stderr).toBe(0);
+			events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"]).slice(4)).toEqual(["session_recorded", "closing_reconciled"]);
+			expect(events[5]?.["estimateId"]).toBe("synthetic-id-1");
+			expect(events[5]?.["path"]).toBe(join(fx.dataDir, "agent-lifecycle", closing[0] as string));
+			expect(recordedIds(fx.callsPath)).toEqual(["synthetic-id-1", "synthetic-id-2", "synthetic-id-1"]);
+			expect(closingNames(fx.dataDir)).toEqual([]);
+			expect(receiptNames(fx.dataDir)).toEqual([]);
+		}, 30_000);
+
+		it("R3: a Stop killed while recording leaves its closing receipt; the next Start reconciles it and a duplicate refusal counts as recorded", async () => {
+			const fx = raceFixture({ recordDelayMs: 1200, oneActualRule: true });
+			runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			ageReceipt(fx.dataDir, "s1", 1);
+			const stop = startHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+			// Taken; the CLI is recording.
+			const closing = await waitFor(() => {
+				const names = closingNames(fx.dataDir);
+				return names.length === 1 && names;
+			}, "the take");
+			expect(receiptNames(fx.dataDir)).toEqual(closing);
+			// Let the CLI start its record first: killing before it is spawned
+			// leaves nothing to reconcile, which is the benign crash.
+			await waitFor(
+				() => calls(fx.callsPath).some((call) => call.args[0] === "record-actual"),
+				"the CLI to start recording",
+			);
+			stop.child.kill("SIGKILL");
+			const killed = await stop.done;
+			expect(killed.status).not.toBe(0);
+			expect(receiptNames(fx.dataDir)).toEqual(closing); // whole, and left behind
+			expect(closingReceipt(fx.dataDir, closing[0] as string)["estimateId"]).toBe("synthetic-id");
+			expect(readJsonl(fx.log).map((event) => event["event"])).toEqual(["session_started"]);
+			// The orphaned CLI finishes its record, as the real one does (the
+			// stub's one-actual rule notes the id when it answers).
+			const recordedPath = join(fx.home, "recorded.txt");
+			await waitFor(
+				() => existsSync(recordedPath) && readFileSync(recordedPath, "utf8").includes("synthetic-id"),
+				"the orphaned CLI's record",
+			);
+			expect(calls(fx.callsPath).map((call) => call.args[0])).toEqual(["pert-estimate", "record-actual"]);
+
+			const next = runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			expect(next.status, next.stderr).toBe(0);
+			const events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"]).slice(1)).toEqual(["session_started", "closing_recorded_already"]);
+			expect(events[events.length - 1]?.["estimateId"]).toBe("synthetic-id");
+			expect(events[events.length - 1]?.["path"]).toBe(join(fx.dataDir, "agent-lifecycle", closing[0] as string));
+			expect(closingNames(fx.dataDir)).toEqual([]);
+			expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]); // the new turn's own
+			const retried = calls(fx.callsPath).filter((call) => call.args[0] === "record-actual");
+			expect(retried).toHaveLength(2);
+			// The hours the killed Stop would have recorded: taken-at minus started-at.
+			expect(retried[1]?.args[retried[1].args.indexOf("--actual-hours") + 1]).toBe("1");
+		}, 30_000);
+
+		it("R3: the next Stop reconciles a leftover whose taker is gone — a retry that succeeds records it", () => {
+			const fx = raceFixture();
+			const now = Date.now();
+			const closing = craftClosing(
+				fx.dataDir,
+				"s1",
+				receiptOwnedBy(fx.home, new Date(now - 7_200_000).toISOString()),
+				{ pid: deadPid(), takenAt: now },
+			);
+			const result = runHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+			expect(result.status, result.stderr).toBe(0);
+			const events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"])).toEqual(["stop_no_session", "closing_reconciled"]);
+			expect(events[1]?.["estimateId"]).toBe("fixture-leftover");
+			expect(events[1]?.["elapsedHours"]).toBe(2);
+			expect(events[1]?.["path"]).toBe(join(fx.dataDir, "agent-lifecycle", closing));
+			expect(calls(fx.callsPath).map((call) => call.args)).toEqual([
+				["record-actual", "--estimate-id", "fixture-leftover", "--actual-hours", "2", "--format", "json"],
+			]);
+			expect(receiptNames(fx.dataDir)).toEqual([]);
+		});
+
+		it("R3: a retry refused for any other reason keeps the receipt under a closing_orphan line; the next event retries once more", () => {
+			const fx = raceFixture({ recordExit: 3 });
+			const now = Date.now();
+			const closing = craftClosing(
+				fx.dataDir,
+				"s1",
+				receiptOwnedBy(fx.home, new Date(now - 7_200_000).toISOString()),
+				{ pid: deadPid(), takenAt: now },
+			);
+			for (const attempt of [1, 2]) {
+				const result = runHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+				expect(result.status, result.stderr).toBe(0);
+				const orphan = lastEvent(readJsonl(fx.log));
+				expect(orphan["event"]).toBe("closing_orphan");
+				expect(orphan["reason"]).toBe("record_actual_failed");
+				expect(orphan["estimateId"]).toBe("fixture-leftover");
+				expect(orphan["exitCode"]).toBe(3);
+				expect(orphan["path"]).toBe(join(fx.dataDir, "agent-lifecycle", closing));
+				expect(closingNames(fx.dataDir)).toEqual([closing]);
+				expect(calls(fx.callsPath)).toHaveLength(attempt);
+			}
+			expect(readJsonl(fx.log).map((event) => event["event"])).toEqual([
+				"stop_no_session",
+				"closing_orphan",
+				"stop_no_session",
+				"closing_orphan",
+			]);
+		});
+
+		it("R3: a young closing receipt whose taker is alive is a Stop in flight — not touched, not logged", () => {
+			const fx = raceFixture();
+			const closing = craftClosing(
+				fx.dataDir,
+				"s1",
+				receiptOwnedBy(fx.home, new Date(Date.now() - 7_200_000).toISOString()),
+				{ pid: process.pid, takenAt: Date.now() },
+			);
+			const result = runHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+			expect(result.status, result.stderr).toBe(0);
+			expect(readJsonl(fx.log).map((event) => event["event"])).toEqual(["stop_no_session"]);
+			expect(closingNames(fx.dataDir)).toEqual([closing]);
+			expect(calls(fx.callsPath)).toHaveLength(0);
+		});
+
+		it("R3: an unreadable leftover, or one owned by another triple, is logged and left in place", () => {
+			const fx = raceFixture();
+			const now = Date.now();
+			const foreign = craftClosing(
+				fx.dataDir,
+				"s1",
+				receiptOwnedBy("/tmp", new Date(now - 7_200_000).toISOString()),
+				{ pid: deadPid(), takenAt: now - 1 },
+			);
+			const torn = craftClosing(fx.dataDir, "s1", {}, { pid: deadPid(), takenAt: now });
+			writeFileSync(join(fx.dataDir, "agent-lifecycle", torn), "{not json", { mode: 0o600 });
+			const result = runHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+			expect(result.status, result.stderr).toBe(0);
+			const orphans = readJsonl(fx.log).filter((event) => event["event"] === "closing_orphan");
+			const byPath = Object.fromEntries(orphans.map((event) => [event["path"], event]));
+			expect(orphans).toHaveLength(2);
+			expect(byPath[join(fx.dataDir, "agent-lifecycle", foreign)]?.["reason"]).toBe("other_owner");
+			expect(byPath[join(fx.dataDir, "agent-lifecycle", torn)]?.["reason"]).toBe("unreadable");
+			expect(readJsonl(fx.log).map((event) => event["event"])).toEqual(["stop_no_session", "closing_orphan", "closing_orphan"]);
+			expect(closingNames(fx.dataDir).sort()).toEqual([foreign, torn].sort());
+			expect(calls(fx.callsPath)).toHaveLength(0);
+		});
+
+		it("R4: a group- or other-writable ancestor of the package root is refused by name and --check prints it; restored, it is accepted", () => {
+			// The stub root is <home>/pkg, so <home> is the ancestor under test.
+			const fx = raceFixture();
+			for (const mode of [0o775, 0o777]) {
+				chmodSync(fx.home, mode);
+				const refused = runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+				expect(refused.status).toBe(0);
+				expect(refused.stderr).toContain(`writable by group or others: ${fx.home} (an ancestor of the package root)`);
+				expect(lastEvent(readJsonl(fx.log))["reason"]).toBe("epoch_bin_invalid");
+				const check = runHook(fx.hookPath, fx.env, {}, ["--check"]);
+				expect(check.status).toBe(2);
+				expect(check.stderr).toContain(`writable by group or others: ${fx.home}`);
+			}
+			expect(calls(fx.callsPath)).toHaveLength(0);
+			chmodSync(fx.home, 0o755);
+			const accepted = runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			expect(accepted.status, accepted.stderr).toBe(0);
+			expect(lastEvent(readJsonl(fx.log))["event"]).toBe("session_started");
+			expect(calls(fx.callsPath)).toHaveLength(1);
+		});
 	});
 });
