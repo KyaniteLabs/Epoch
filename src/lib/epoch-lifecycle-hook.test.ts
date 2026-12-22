@@ -193,7 +193,12 @@ function writeHook(
 		liftKimiHold?: boolean;
 		pin?: RuntimePin;
 		noHardLinks?: "claim" | "put-back" | "all";
-		interleave?: { anchor: string; injected: string };
+		/** A block run where the anchor stands: after it, or before it. */
+		interleave?:
+			| { anchor: string; injected: string; before?: boolean }
+			| Array<{ anchor: string; injected: string; before?: boolean }>;
+		/** One exact line replaced by another — a call made to fail where it stands. */
+		substitute?: { line: string; replacement: string } | Array<{ line: string; replacement: string }>;
 	} = {},
 ): string {
 	mkdirSync(dir, { recursive: true });
@@ -224,10 +229,17 @@ function writeHook(
 			source = source.replace(line, NO_HARD_LINKS_THROW);
 		}
 	}
-	if (options.interleave) {
-		const { anchor, injected } = options.interleave;
+	for (const { line, replacement } of [options.substitute ?? []].flat()) {
+		expect(source.split(line)).toHaveLength(2);
+		expect(line).not.toBe(replacement);
+		source = source.replace(line, replacement);
+	}
+	for (const { anchor, injected, before } of [options.interleave ?? []].flat()) {
 		expect(source.split(anchor)).toHaveLength(2);
-		source = source.replace(anchor, `${anchor}\n${injected}`);
+		source = source.replace(
+			anchor,
+			before ? `${injected}\n${anchor}` : `${anchor}\n${injected}`,
+		);
 	}
 	const hookPath = join(dir, "epoch-lifecycle-hook.mjs");
 	writeFileSync(hookPath, source);
@@ -2137,5 +2149,306 @@ describe("concurrency, atomicity and custody", () => {
 			expect(recordCalls(fx.callsPath)).toEqual([]);
 		}, 30_000);
 		});
+
+	describe("Security round 4 at 39714deb: the handover fence fails closed and names the claim it refuses (R7, R8)", () => {
+		// The finalizer's gap: after its own claim is taken, before the publish.
+		const GAP_ANCHOR =
+			"		if (outcome !== \"removed\") return orphanFinalReceipt(sessionId, receipt, bytes);";
+		// The fence write's first argument: replaced by a throw, the write fails where it stands.
+		const FENCE_WRITE_ARG = "			fenceFileFor(sessionId, identity.claimId),";
+		// The publish itself: a throw right before it, inside the handover, is a receipt write that fails after the estimate was spent.
+		const PUBLISH_IN_LOOP = "			published = publishExclusive(sessionFile, bytes);";
+		// The claimant's look for the fence or the marker, right after its claim.
+		const LOOK = "	const holding = handoverHolding(sessionId, claimId);";
+		// The claim: a Start held here has passed its pre-claim look and has not claimed yet.
+		const CLAIM = "	let claimed = publishExclusive(sessionFile, claimBytes);";
+		// Right before the estimate call: a duplicate spawned here passes the pre-claim look while no fence exists.
+		const BEFORE_ESTIMATE =
+			"	const pessimistic = envNumber(\"EPOCH_LIFECYCLE_PESSIMISTIC_HOURS\", 3);";
+		const syncSleep = (ms: number) =>
+			`Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${ms});`;
+		const heldUntil = (path: string) =>
+			`const deadline = Date.now() + 10000;\n while (!__fs.existsSync(${path}) && Date.now() < deadline) ${syncSleep(2)}`;
+		const startArgs = (callsPath: string) =>
+			calls(callsPath).map((call) => call.args[0]);
+
+		it("R7: a fence that cannot be written fails closed — the claim stays, the receipt is orphaned, a duplicate Start spends nothing", async () => {
+			const fx = raceFixture({ distinctEstimateIds: true });
+			// On the previous head a full duplicate Start ran to completion inside
+			// the gap and claimed the unfenced slot; it is still spawned there, so
+			// a hook that takes the claim without a fence is caught by behaviour.
+			const DUPLICATE_START = [
+				"if (process.env.TEST_R7_DUPLICATE_START) {",
+				'	const __cp = await import("node:child_process");',
+				'	const __url = await import("node:url");',
+				"	__cp.spawnSync(",
+				"		process.execPath,",
+				'		[__url.fileURLToPath(import.meta.url), "UserPromptSubmit"],',
+				"		{",
+				'			input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: sessionId, cwd: receipt.cwd, prompt: "hello" }),',
+				'			env: { ...process.env, TEST_R7_DUPLICATE_START: "0" },',
+				'			encoding: "utf8",',
+				"			timeout: 30000,",
+				"		},",
+				"	);",
+				"}",
+			].join("\n");
+			const hookPath = writeHook(join(fx.home, "hook-r7"), {
+				pin: pinFor(fx.stubRoot),
+				substitute: {
+					line: FENCE_WRITE_ARG,
+					replacement: '(() => { throw Object.assign(new Error("fixture: the fence cannot be written"), { code: "EACCES" }); })(),',
+				},
+				interleave: { anchor: GAP_ANCHOR, injected: DUPLICATE_START },
+			});
+			const start = runHook(
+				hookPath,
+				{ ...fx.env, TEST_R7_DUPLICATE_START: "1" },
+				codexPayload("UserPromptSubmit", "s1", fx.home),
+			);
+			expect(start.status, start.stderr).toBe(0);
+			expect(start.stderr).toContain("could not raise the handover fence");
+			// The claim is the active name, pending and carrying its id; the
+			// receipt is whole under a closing name; no fence was written or left.
+			const active = JSON.parse(readReceipt(fx.dataDir, "s1")) as Payload;
+			expect(active["estimateId"]).toBeUndefined();
+			expect(active["claimId"]).toMatch(/^\d+-[0-9a-z]{1,8}$/);
+			const closings = closingNames(fx.dataDir);
+			expect(closings).toHaveLength(1);
+			expect(closingReceipt(fx.dataDir, closings[0] as string)["estimateId"]).toBe("synthetic-id-1");
+			expect(receiptNames(fx.dataDir).filter((name) => name.startsWith("inflight-"))).toEqual([]);
+			let events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"])).toEqual([
+				"handover_refused",
+				"receipt_orphaned",
+				"session_started",
+			]);
+			expect(events[0]).toMatchObject({
+				sessionId: "s1",
+				estimateId: "synthetic-id-1",
+				reason: "EACCES",
+				claim: "left_in_place",
+			});
+			expect(events[0]).toMatchObject({ claimId: active["claimId"] });
+			expect(events[2]).toMatchObject({ estimateId: "synthetic-id-1", receipt: "closing" });
+			// A Start afterwards finds the claim still holding the slot and spends
+			// nothing; its reconcile clears the orphan, which is below the minimum actual.
+			const second = runHook(hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			expect(second.status, second.stderr).toBe(0);
+			expect(startArgs(fx.callsPath)).toEqual(["pert-estimate"]);
+			events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"]).slice(3)).toEqual([
+				"skip_pending_session",
+				"session_skipped",
+			]);
+			expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]);
+			// The next Stop has no pair to record and leaves the claim.
+			const stop = await spawnHook(hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+			expect(stop.status, stop.stderr).toBe(0);
+			expect(readJsonl(fx.log).map((event) => event["event"]).slice(5)).toEqual([
+				"stop_before_estimate",
+			]);
+			expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]);
+			expect(recordCalls(fx.callsPath)).toEqual([]);
+		}, 30_000);
+
+		it("after the estimate is spent, a receipt write that fails never releases the claim unfenced: a duplicate Start spends nothing", () => {
+			const fx = raceFixture({ distinctEstimateIds: true });
+			const hookPath = writeHook(join(fx.home, "hook-write-fail"), {
+				pin: pinFor(fx.stubRoot),
+				interleave: {
+					anchor: PUBLISH_IN_LOOP,
+					injected: 'throw Object.assign(new Error("fixture: no space left on device"), { code: "ENOSPC" });',
+					before: true,
+				},
+			});
+			const start = runHook(hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			expect(start.status, start.stderr).toBe(0);
+			expect(start.stderr).toContain("the session claim is restored");
+			// The claim is back at the active name, behind the fence, carrying its
+			// id; the receipt is whole under a closing name; no fence was left.
+			const active = JSON.parse(readReceipt(fx.dataDir, "s1")) as Payload;
+			expect(active["estimateId"]).toBeUndefined();
+			expect(active["claimId"]).toMatch(/^\d+-[0-9a-z]{1,8}$/);
+			const closings = closingNames(fx.dataDir);
+			expect(closings).toHaveLength(1);
+			expect(closingReceipt(fx.dataDir, closings[0] as string)["estimateId"]).toBe("synthetic-id-1");
+			expect(receiptNames(fx.dataDir).filter((name) => name.startsWith("inflight-"))).toEqual([]);
+			const events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"])).toEqual([
+				"handover_incomplete",
+				"receipt_orphaned",
+				"session_started",
+			]);
+			expect(events[0]).toMatchObject({
+				reason: "ENOSPC",
+				estimateId: "synthetic-id-1",
+				claim: "restored",
+			});
+			expect(events[0]).toMatchObject({ claimId: active["claimId"] });
+			expect(events[2]).toMatchObject({ estimateId: "synthetic-id-1", receipt: "closing" });
+			// A duplicate Start finds the slot held and spends nothing; its
+			// reconcile clears the orphan, which is below the minimum actual.
+			const second = runHook(hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			expect(second.status, second.stderr).toBe(0);
+			expect(startArgs(fx.callsPath)).toEqual(["pert-estimate"]);
+			expect(readJsonl(fx.log).map((event) => event["event"]).slice(3)).toEqual([
+				"skip_pending_session",
+				"session_skipped",
+			]);
+			expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]);
+		}, 30_000);
+
+		it("R8: a duplicate Start held past the publish retries yields on the marker naming its claim: one estimate", async () => {
+			const fx = raceFixture({ distinctEstimateIds: true });
+			const fixtureDir = join(fx.home, "fixture");
+			mkdirSync(fixtureDir, { recursive: true });
+			const fixtureFile = (name: string) => `join(process.env.TEST_FIXTURE_DIR, "${name}")`;
+			// The first Start spawns a full duplicate before its estimate call and
+			// waits until the duplicate has passed its pre-claim look (no fence
+			// yet). The duplicate is held before its claim until the first Start
+			// has taken its own claim — the gap — claims in that instant, and is
+			// held again for 1500 ms, past the publish retries, before it looks
+			// for the fence.
+			const SPAWN = [
+				"if (process.env.TEST_R8_SPAWN === \"1\") {",
+				'	const __cp = await import("node:child_process");',
+				'	const __url = await import("node:url");',
+				'	const __fs = await import("node:fs");',
+				`	__fs.writeFileSync(${fixtureFile("duplicate-stdin.txt")}, JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: sessionId, cwd: owner.cwd, prompt: "hello" }) + "\\n");`,
+				"	__cp.spawn(",
+				"		process.execPath,",
+				'		[__url.fileURLToPath(import.meta.url), "UserPromptSubmit"],',
+				"		{",
+				'			env: { ...process.env, TEST_R8_SPAWN: "0", TEST_R8_HELD: "1" },',
+				`			stdio: [__fs.openSync(${fixtureFile("duplicate-stdin.txt")}, "r"), "ignore", "ignore"],`,
+				"		},",
+				"	).unref();",
+				`	${heldUntil(fixtureFile("look-passed.txt"))}`,
+				"}",
+			].join("\n");
+			const HELD_BEFORE_CLAIM = [
+				"if (process.env.TEST_R8_HELD === \"1\") {",
+				'	const __fs = await import("node:fs");',
+				`	__fs.writeFileSync(${fixtureFile("look-passed.txt")}, "1");`,
+				`	${heldUntil(fixtureFile("gap-open.txt"))}`,
+				"}",
+			].join("\n");
+			const GAP_SIGNAL = [
+				"if (process.env.TEST_R8_SPAWN === \"1\") {",
+				'	const __fs = await import("node:fs");',
+				`	__fs.writeFileSync(${fixtureFile("gap-open.txt")}, "1");`,
+				`	${heldUntil("sessionFile")}`,
+				"}",
+			].join("\n");
+			const HELD_AFTER_CLAIM = `if (process.env.TEST_R8_HELD === "1") ${syncSleep(1500)}`;
+			const hookPath = writeHook(join(fx.home, "hook-r8"), {
+				pin: pinFor(fx.stubRoot),
+				interleave: [
+					{ anchor: BEFORE_ESTIMATE, injected: SPAWN },
+					{ anchor: CLAIM, injected: HELD_BEFORE_CLAIM, before: true },
+					{ anchor: GAP_ANCHOR, injected: GAP_SIGNAL },
+					{ anchor: LOOK, injected: HELD_AFTER_CLAIM, before: true },
+				],
+			});
+			const start = await spawnHook(
+				hookPath,
+				{ ...fx.env, TEST_R8_SPAWN: "1", TEST_FIXTURE_DIR: fixtureDir },
+				codexPayload("UserPromptSubmit", "s1", fx.home),
+			);
+			expect(start.status, start.stderr).toBe(0);
+			// The duplicate settles: it yields on the marker, releases its claim,
+			// removes the marker, and its own reconcile clears the orphan.
+			await waitFor(
+				() =>
+					readJsonl(fx.log).some((event) => event["event"] === "session_skipped") &&
+					receiptNames(fx.dataDir).length === 0,
+				"the duplicate's yield and the orphan's clearance",
+			);
+			expect(startArgs(fx.callsPath)).toEqual(["pert-estimate"]);
+			expect(receiptNames(fx.dataDir)).toEqual([]);
+			const events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"])).toEqual([
+				"handover_yield_requested",
+				"receipt_orphaned",
+				"session_started",
+				"skip_pending_session",
+				"session_skipped",
+			]);
+			expect(events[0]).toMatchObject({
+				sessionId: "s1",
+				estimateId: "synthetic-id-1",
+				foreignClaimId: expect.stringMatching(/^\d+-[0-9a-z]{1,8}$/),
+				claimId: expect.stringMatching(/^\d+-[0-9a-z]{1,8}$/),
+			});
+			expect(events[0]).toMatchObject({ foreignClaimId: expect.stringMatching(/^\d+-[0-9a-z]{1,8}$/) });
+			expect((events[0] as Event)["foreignClaimId"]).not.toBe((events[0] as Event)["claimId"]);
+			expect(events[2]).toMatchObject({ estimateId: "synthetic-id-1", receipt: "closing" });
+			expect(events[3]).toMatchObject({ sessionId: "s1", reason: "handed_over" });
+			expect(events[3]).not.toHaveProperty("estimateId");
+			expect(events[4]).toMatchObject({ estimateId: "synthetic-id-1", reason: "below_minimum_actual" });
+		}, 30_000);
+
+		it("a marker naming the claim is honoured while young and cleared once older than the pending window", () => {
+			const fx = raceFixture({ distinctEstimateIds: true });
+			const MARKER = [
+				"if (process.env.TEST_MARKER_AGE_MINUTES) {",
+				'	const __fs = await import("node:fs");',
+				'	const claim = JSON.parse(__fs.readFileSync(sessionFile, "utf8")).claimId;',
+				`	__fs.writeFileSync(join(LOG_DIR, "handed-s1-" + claim + ".json"), JSON.stringify({ sessionId, claimId: claim, at: new Date(Date.now() - Number(process.env.TEST_MARKER_AGE_MINUTES) * 60000).toISOString() }), { mode: 0o600 });`,
+				"}",
+			].join("\n");
+			const hookPath = writeHook(join(fx.home, "hook-marker"), {
+				pin: pinFor(fx.stubRoot),
+				interleave: { anchor: LOOK, injected: MARKER, before: true },
+			});
+			// Young: the Start yields, spends nothing, and removes the marker.
+			const young = runHook(
+				hookPath,
+				{ ...fx.env, TEST_MARKER_AGE_MINUTES: "0" },
+				codexPayload("UserPromptSubmit", "s1", fx.home),
+			);
+			expect(young.status, young.stderr).toBe(0);
+			expect(startArgs(fx.callsPath)).toEqual([]);
+			expect(receiptNames(fx.dataDir)).toEqual([]);
+			expect(readJsonl(fx.log)).toMatchObject([{ event: "skip_pending_session", sessionId: "s1", reason: "handed_over" }]);
+			// Six minutes old: a leftover — removed, and the Start proceeds.
+			const old = runHook(
+				hookPath,
+				{ ...fx.env, TEST_MARKER_AGE_MINUTES: "6" },
+				codexPayload("UserPromptSubmit", "s1", fx.home),
+			);
+			expect(old.status, old.stderr).toBe(0);
+			expect(startArgs(fx.callsPath)).toEqual(["pert-estimate"]);
+			expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]);
+			expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("synthetic-id-1");
+			expect(readJsonl(fx.log).map((event) => event["event"])).toEqual(["skip_pending_session", "session_started"]);
+		}, 30_000);
+
+		it("a claim displaced before the estimate call is neither spent for nor touched", () => {
+			const fx = raceFixture({ distinctEstimateIds: true });
+			const DISPLACE = [
+				'	const __fs = await import("node:fs");',
+				'	__fs.renameSync(sessionFile, join(process.env.TEST_FIXTURE_DIR, "displaced-claim.json"));',
+				"	// A later turn's receipt now holds the name.",
+				'	__fs.writeFileSync(sessionFile, JSON.stringify({ sessionId, cwd: owner.cwd, lifecycleClient: owner.client, claimId: "9999-later", startedAt: new Date().toISOString(), estimateId: "synthetic-id-9", cli: "stub" }), { mode: 0o600 });',
+			].join("\n");
+			const fixtureDir = join(fx.home, "fixture");
+			mkdirSync(fixtureDir, { recursive: true });
+			const hookPath = writeHook(join(fx.home, "hook-displaced"), {
+				pin: pinFor(fx.stubRoot),
+				interleave: { anchor: LOOK, injected: DISPLACE, before: true },
+			});
+			const start = runHook(
+				hookPath,
+				{ ...fx.env, TEST_FIXTURE_DIR: fixtureDir },
+				codexPayload("UserPromptSubmit", "s1", fx.home),
+			);
+			expect(start.status, start.stderr).toBe(0);
+			expect(startArgs(fx.callsPath)).toEqual([]);
+			expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("synthetic-id-9");
+			expect(readJsonl(fx.log)).toMatchObject([{ event: "skip_pending_session", sessionId: "s1", reason: "claim_displaced" }]);
+		}, 30_000);
+	});
 	});
 });
