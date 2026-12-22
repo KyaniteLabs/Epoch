@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	chmodSync,
@@ -12,6 +12,7 @@ import {
 	rmSync,
 	symlinkSync,
 	unlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -111,7 +112,10 @@ function runHook(
 }
 
 function writeTrusted(path: string, content: string, mode = 0o644): void {
+	// Directories too: under umask 002 a fresh directory is 0775, which the
+	// hook's custody check refuses, as it refuses 0664 files.
 	mkdirSync(dirname(path), { recursive: true });
+	chmodSync(dirname(path), 0o755);
 	writeFileSync(path, content);
 	chmodSync(path, mode);
 }
@@ -176,19 +180,29 @@ function pinFor(root: string): RuntimePin {
 function installStubRuntime(
 	root: string,
 	callsPath: string,
-	options: { versionOutput?: string } = {},
+	options: {
+		versionOutput?: string;
+		pertDelayMs?: number;
+		recordDelayMs?: number;
+		recordExit?: number;
+	} = {},
 ): void {
 	const cli = [
 		'const fs = require("node:fs");',
 		"const args = process.argv.slice(2);",
 		'const seen = Object.keys(process.env)',
-		'\t.filter((k) => k.startsWith("EPOCH_") || k === "HOME" || k === "PATH")',
-		"\t.sort();",
+		'	.filter((k) => k.startsWith("EPOCH_") || k === "HOME" || k === "PATH")',
+		"	.sort();",
 		`fs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify({ args, env: seen, cwd: process.cwd() }) + "\\n");`,
+		"const answer = () => {",
 		'if (args[0] === "pert-estimate")',
-		'\tprocess.stdout.write(JSON.stringify({ data: { feedbackRef: "synthetic-id", expected: 1 } }) + "\\n");',
+		'	process.stdout.write(JSON.stringify({ data: { feedbackRef: "synthetic-id", expected: 1 } }) + "\\n");',
 		'if (args[0] === "--version")',
-		`\tprocess.stdout.write(${JSON.stringify(`${options.versionOutput ?? STUB_VERSION}\n`)});`,
+		`	process.stdout.write(${JSON.stringify(`${options.versionOutput ?? STUB_VERSION}\n`)});`,
+		`if (args[0] === "record-actual" && ${Number(options.recordExit ?? 0)} !== 0) process.exit(${Number(options.recordExit ?? 0)});`,
+		"};",
+		`const delay = args[0] === "pert-estimate" ? ${Number(options.pertDelayMs ?? 0)} : args[0] === "record-actual" ? ${Number(options.recordDelayMs ?? 0)} : 0;`,
+		"if (delay > 0) setTimeout(answer, delay); else answer();",
 	].join("\n");
 	writeTrusted(
 		join(root, "package.json"),
@@ -213,6 +227,7 @@ function installStubRuntime(
  */
 function installRealRuntime(root: string): void {
 	mkdirSync(root, { recursive: true });
+	chmodSync(root, 0o755);
 	cpSync(join(REPO_ROOT, "dist"), join(root, "dist"), { recursive: true });
 	for (const entry of readdirSync(join(root, "dist"))) {
 		chmodSync(join(root, "dist", entry), 0o644);
@@ -1039,5 +1054,176 @@ describe("qualified fixture groups from t_39b11886", () => {
 		expect(lastEvent(readJsonl(fx.log))["reason"]).toBe("epoch_bin_invalid");
 		expect(readReceipt(fx.dataDir, "synthetic-session")).toBe(before);
 		expect(calls(fx.callsPath)).toHaveLength(0);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Security intake at the first head (e216763f): receipt ownership, the
+// record-actual/estimate steps and receipt removal are separate asynchronous
+// operations. These tests hold the hook to: one estimate per session however
+// many Starts overlap, one actual however many Stops overlap or repeat,
+// receipts that are never observed half-written, unreadable receipts that are
+// never destroyed, and custody of the package directories between pin
+// verification and execution.
+// ---------------------------------------------------------------------------
+describe("concurrency, atomicity and custody", () => {
+	function spawnHook(hookPath: string, env: NodeJS.ProcessEnv, payload: Payload) {
+		return new Promise<{ status: number | null; stderr: string }>((resolve) => {
+			const child = spawn(process.execPath, [hookPath], { env, stdio: ["pipe", "pipe", "pipe"] });
+			let stderr = "";
+			child.stderr.setEncoding("utf8");
+			child.stderr.on("data", (chunk: string) => {
+				stderr += chunk;
+			});
+			child.on("close", (status) => resolve({ status, stderr }));
+			child.stdin.end(JSON.stringify(payload));
+		});
+	}
+
+	function raceFixture(options: Parameters<typeof installStubRuntime>[2] = {}) {
+		const home = tempRoot("epoch-hook-race-");
+		const dataDir = join(home, "data");
+		const callsPath = join(home, "calls.jsonl");
+		const stubRoot = join(home, "pkg");
+		installStubRuntime(stubRoot, callsPath, options);
+		const hookPath = writeHook(join(home, "hook"), { pin: pinFor(stubRoot) });
+		const env = hookEnv(home, dataDir);
+		env["EPOCH_BIN"] = join(stubRoot, "dist", "index.js");
+		return { home, dataDir, callsPath, stubRoot, hookPath, env, log: join(dataDir, "agent-lifecycle.log") };
+	}
+
+	const receiptNames = (dataDir: string) =>
+		readdirSync(join(dataDir, "agent-lifecycle")).sort();
+
+	it("two overlapping Starts for one session produce one estimate and one whole receipt", async () => {
+		const fx = raceFixture({ pertDelayMs: 400 });
+		const results = await Promise.all([
+			spawnHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home)),
+			spawnHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home)),
+		]);
+		expect(results.map((r) => r.status)).toEqual([0, 0]);
+		expect(calls(fx.callsPath).map((call) => call.args[0])).toEqual(["pert-estimate"]);
+		// No half-written or temporary file survives; the receipt is complete.
+		expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]);
+		expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("synthetic-id");
+		expect(readJsonl(fx.log).filter((event) => event["event"] === "session_started")).toHaveLength(1);
+	});
+
+	it("a Stop during the in-flight estimate leaves the pending receipt for a later Stop", async () => {
+		const fx = raceFixture({ pertDelayMs: 400 });
+		// The Start claims its slot within its first ~100 ms and the estimate
+		// takes 400 ms: the Stop lands after the claim and before the estimate.
+		const start = spawnHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		const stop = await spawnHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+		await start;
+		expect(stop.status).toBe(0);
+		expect(calls(fx.callsPath).map((call) => call.args[0])).toEqual(["pert-estimate"]);
+		expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]);
+		expect(readJsonl(fx.log).map((event) => event["event"])).toContain("stop_before_estimate");
+		// The later Stop finalizes the pair exactly once.
+		ageReceipt(fx.dataDir, "s1", 1);
+		const later = runHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+		expect(later.status, later.stderr).toBe(0);
+		expect(calls(fx.callsPath).map((call) => call.args[0])).toEqual(["pert-estimate", "record-actual"]);
+		expect(receiptNames(fx.dataDir)).toEqual([]);
+	});
+
+	it("two duplicate Stops record the actual once; a later duplicate is a no-op", async () => {
+		const fx = raceFixture({ recordDelayMs: 400 });
+		runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+		ageReceipt(fx.dataDir, "s1", 1);
+		const results = await Promise.all([
+			spawnHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home)),
+			spawnHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home)),
+		]);
+		expect(results.map((r) => r.status)).toEqual([0, 0]);
+		expect(calls(fx.callsPath).map((call) => call.args[0])).toEqual(["pert-estimate", "record-actual"]);
+		const events = readJsonl(fx.log).map((event) => event["event"]);
+		expect(events.filter((name) => name === "session_recorded")).toHaveLength(1);
+		expect(events.filter((name) => name === "stop_no_session")).toHaveLength(1);
+		expect(events).not.toContain("record_actual_failed");
+		expect(receiptNames(fx.dataDir)).toEqual([]);
+
+		const again = runHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+		expect(again.status).toBe(0);
+		expect(lastEvent(readJsonl(fx.log))["event"]).toBe("stop_no_session");
+		expect(calls(fx.callsPath)).toHaveLength(2);
+	});
+
+	it("a failed record-actual puts the receipt back for a retry, unless a new turn claimed the slot", () => {
+		// The stub refuses record-actual (exit 2) from the start, so the pin covers it.
+		const fx = raceFixture({ recordExit: 2 });
+		writeReceipt(fx.dataDir, "s1", {
+			estimateId: "fixture-not-real",
+			sessionId: "s1",
+			cwd: fx.home,
+			startedAt: new Date(Date.now() - 3_600_000).toISOString(),
+			lifecycleClient: "codex",
+		});
+		const failed = runHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+		expect(failed.status).toBe(0);
+		expect(lastEvent(readJsonl(fx.log))["event"]).toBe("record_actual_failed");
+		expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]);
+		expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("fixture-not-real");
+	});
+
+	it("an unreadable receipt at Stop is logged and left in place (fail-safe)", () => {
+		const fx = raceFixture();
+		mkdirSync(join(fx.dataDir, "agent-lifecycle"), { recursive: true });
+		writeFileSync(receiptPath(fx.dataDir, "s1"), "{not json", { mode: 0o600 });
+		const result = runHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+		expect(result.status).toBe(0);
+		expect(lastEvent(readJsonl(fx.log))["event"]).toBe("session_unreadable");
+		expect(readReceipt(fx.dataDir, "s1")).toBe("{not json");
+		expect(calls(fx.callsPath)).toHaveLength(0);
+	});
+
+	it("an unreadable receipt at Start is skipped while fresh and replaced once older than the pending window", () => {
+		const fx = raceFixture();
+		mkdirSync(join(fx.dataDir, "agent-lifecycle"), { recursive: true });
+		writeFileSync(receiptPath(fx.dataDir, "s1"), "{not json", { mode: 0o600 });
+		const fresh = runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+		expect(fresh.status).toBe(0);
+		expect(lastEvent(readJsonl(fx.log))["event"]).toBe("session_unreadable");
+		expect(calls(fx.callsPath)).toHaveLength(0);
+		expect(readReceipt(fx.dataDir, "s1")).toBe("{not json");
+
+		utimesSync(receiptPath(fx.dataDir, "s1"), new Date(Date.now() - 600_000), new Date(Date.now() - 600_000));
+		const stale = runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+		expect(stale.status, stale.stderr).toBe(0);
+		expect(lastEvent(readJsonl(fx.log))["event"]).toBe("session_started");
+		expect(calls(fx.callsPath)).toHaveLength(1);
+		expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("synthetic-id");
+		expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]);
+	});
+
+	it("a group-writable dist/ directory is refused: custody between verification and execution", () => {
+		const fx = raceFixture();
+		chmodSync(join(fx.stubRoot, "dist"), 0o775);
+		const result = runHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+		expect(result.status).toBe(0);
+		expect(result.stderr).toContain("writable by group or others");
+		expect(result.stderr).toContain("dist/");
+		expect(lastEvent(readJsonl(fx.log))["reason"]).toBe("epoch_bin_invalid");
+		expect(calls(fx.callsPath)).toHaveLength(0);
+	});
+
+	it("a failed estimate leaves no receipt behind, so the next prompt retries at once", () => {
+		const fx = raceFixture({ recordExit: 0 });
+		installStubRuntime(fx.stubRoot, fx.callsPath, { versionOutput: STUB_VERSION });
+		// pert-estimate answers without a feedbackRef
+		writeTrusted(
+			join(fx.stubRoot, "dist", "index.js"),
+			readFileSync(join(fx.stubRoot, "dist", "index.js"), "utf8").replace(
+				'feedbackRef: "synthetic-id", expected: 1',
+				"expected: 1",
+			),
+		);
+		const hookPath = writeHook(join(fx.home, "hook"), { pin: pinFor(fx.stubRoot) });
+		const result = runHook(hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+		expect(result.status).toBe(0);
+		expect(lastEvent(readJsonl(fx.log))["event"]).toBe("estimate_failed");
+		expect(receiptNames(fx.dataDir)).toEqual([]);
 	});
 });

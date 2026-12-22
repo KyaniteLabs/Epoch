@@ -24,6 +24,13 @@
 //   a receipt written before the triple existed is treated as Codex's.
 //   A payload without a session id or with a relative cwd is refused.
 //
+// Receipts are written whole or not at all. A Start claims its slot with a
+//   pending receipt before it spends an estimate (exclusive create), a Stop
+//   takes the receipt by rename before it records, and the final receipt is
+//   renamed into place. Overlapping Starts yield one estimate, duplicate Stops
+//   one actual, and a receipt that cannot be read is never destroyed while it
+//   is young — it may be another process's write still in flight.
+//
 // Kimi hold:
 //   KIMI_NATIVE_CONTRACT_VERIFIED is a source constant set to false. While it
 //   is false, every Kimi event (client_type kimi_code_cli / kimi_code_desktop /
@@ -49,6 +56,9 @@
 //   pinned version with bin.epoch = dist/index.js, and package.json plus every
 //   file under dist/ hash to RUNTIME_PIN. dist/index.js imports 16 sibling
 //   chunks, so pinning index.js alone would leave code that runs unpinned.
+//   The package root, dist/ and every directory under it are trust-checked
+//   too, so no one else can swap a verified file before it executes; the
+//   current user is the trust boundary, as for the hook itself.
 //
 // Spawn: the CLI runs with cwd = its package root and an allow-listed
 // environment. No EPOCH_TELEMETRY* or EPOCH_TELEMETRY_SUBMIT_* variable
@@ -82,10 +92,12 @@ import {
 	appendFileSync,
 	chmodSync,
 	existsSync,
+	linkSync,
 	mkdirSync,
 	readFileSync,
 	readdirSync,
 	realpathSync,
+	renameSync,
 	statSync,
 	unlinkSync,
 	writeFileSync,
@@ -107,6 +119,9 @@ const CLI_TIMEOUT_MS = 60_000;
 // Receipts, the ledger and their directory carry cwd and session ids: private.
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
+// A Start claims its slot before spending an estimate; a claim younger than
+// this without an estimateId belongs to a Start still in flight.
+const PENDING_WINDOW_MS = 5 * 60_000;
 
 // Kimi hold — see the header. Change only with a source-level decision backed
 // by a native Kimi canary (Security requirement D, card t_39b11886).
@@ -296,20 +311,27 @@ function sha256File(path) {
 	return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
-/** Null when the file is the current user's and not group/other-writable. */
-function trustProblem(path) {
+/** Null when `path` is the current user's, of the expected kind, and not group/other-writable. */
+function trustProblem(path, kind) {
 	const st = statSync(path);
-	if (!st.isFile()) return "not a regular file";
+	if (kind === "dir" ? !st.isDirectory() : !st.isFile())
+		return kind === "dir" ? "not a directory" : "not a regular file";
 	if (typeof process.getuid === "function" && st.uid !== process.getuid())
 		return "not owned by the current user";
 	if ((st.mode & 0o022) !== 0) return "writable by group or others";
 	return null;
 }
 
-/** Every regular file under root, keyed `<base>/<relative posix path>`. */
+/**
+ * Every regular file under root, keyed `<base>/<relative posix path>`. Each
+ * directory is trust-checked too: a group-writable directory would let a file
+ * be swapped in after verification and before execution.
+ */
 function listTree(root, base) {
 	const files = new Map();
 	const walk = (dir, rel) => {
+		const dirProblem = trustProblem(dir, "dir");
+		if (dirProblem) throw new Error(`${dirProblem}: ${rel}/`);
 		for (const entry of readdirSync(dir, { withFileTypes: true })) {
 			const abs = join(dir, entry.name);
 			const relPath = `${rel}/${entry.name}`;
@@ -331,12 +353,17 @@ function inspectRuntime(entry) {
 	try {
 		if (!existsSync(entry)) return { ok: false, reason: "missing" };
 		const cli = realpathSync(entry);
-		const cliProblem = trustProblem(cli);
+		const cliProblem = trustProblem(cli, "file");
 		if (cliProblem) return { ok: false, reason: `${cliProblem}: ${cli}` };
 
 		const root = dirname(dirname(cli));
+		// Custody of the package root: every directory the verified bytes sit in
+		// must be the user's own and not writable by anyone else, from here to
+		// execution.
+		const rootProblem = trustProblem(root, "dir");
+		if (rootProblem) return { ok: false, reason: `${rootProblem}: ${root}` };
 		const manifestPath = join(root, "package.json");
-		const manifestProblem = trustProblem(manifestPath);
+		const manifestProblem = trustProblem(manifestPath, "file");
 		if (manifestProblem)
 			return { ok: false, reason: `${manifestProblem}: ${manifestPath}` };
 		let manifest;
@@ -378,7 +405,7 @@ function inspectRuntime(entry) {
 			};
 		}
 		for (const [rel, abs] of files) {
-			const problem = trustProblem(abs);
+			const problem = trustProblem(abs, "file");
 			if (problem) return { ok: false, reason: `${problem}: ${rel}` };
 			if (sha256File(abs) !== RUNTIME_PIN.files[rel]) {
 				return {
@@ -529,11 +556,19 @@ async function readStdin() {
 	return Buffer.concat(chunks).toString("utf8");
 }
 
-function sessionFileFor(sessionId) {
-	const safe = String(sessionId)
+function safeSessionId(sessionId) {
+	return String(sessionId)
 		.replace(/[^A-Za-z0-9._-]/g, "_")
 		.slice(0, 120);
-	return join(LOG_DIR, `active-${safe}.json`);
+}
+
+function sessionFileFor(sessionId) {
+	return join(LOG_DIR, `active-${safeSessionId(sessionId)}.json`);
+}
+
+/** Where a Stop moves a receipt while it records, so a duplicate Stop cannot. */
+function closingFileFor(sessionId) {
+	return join(LOG_DIR, `closing-${safeSessionId(sessionId)}.json`);
 }
 
 function readReceipt(sessionFile) {
@@ -541,19 +576,73 @@ function readReceipt(sessionFile) {
 	try {
 		const session = JSON.parse(readFileSync(sessionFile, "utf8"));
 		if (!session || typeof session !== "object")
-			return { status: "unreadable" };
+			throw new Error("receipt is not an object");
 		return { status: "ok", session };
 	} catch {
-		return { status: "unreadable" };
+		let mtimeMs = 0;
+		try {
+			mtimeMs = statSync(sessionFile).mtimeMs;
+		} catch {
+			/* ignore */
+		}
+		return { status: "unreadable", mtimeMs };
 	}
 }
 
-function writeReceipt(sessionFile, session) {
+function writeTempReceipt(sessionFile, receipt) {
+	const temp = `${sessionFile}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
+	writeFileSync(temp, JSON.stringify(receipt, null, 2), { mode: FILE_MODE, flag: "wx" });
+	chmodSync(temp, FILE_MODE);
+	return temp;
+}
+
+/**
+ * Create the receipt unless the slot is already taken. The content is written
+ * to a private temp file and hard-linked into place, so the final path either
+ * does not exist or holds a whole receipt, and two overlapping Starts agree on
+ * one winner (EEXIST). True when this call created it.
+ */
+function claimReceipt(sessionFile, receipt) {
 	ensureStateDir();
-	writeFileSync(sessionFile, JSON.stringify(session, null, 2), {
-		mode: FILE_MODE,
-	});
-	chmodSync(sessionFile, FILE_MODE);
+	const temp = writeTempReceipt(sessionFile, receipt);
+	try {
+		linkSync(temp, sessionFile);
+		return true;
+	} catch (err) {
+		if (err?.code === "EEXIST") return false;
+		if (
+			err?.code === "EPERM" ||
+			err?.code === "ENOTSUP" ||
+			err?.code === "EOPNOTSUPP"
+		) {
+			// No hard links on this filesystem: atomic, but not exclusive.
+			renameSync(temp, sessionFile);
+			return true;
+		}
+		throw err;
+	} finally {
+		try {
+			unlinkSync(temp);
+		} catch {
+			/* already renamed away */
+		}
+	}
+}
+
+/** Replace the receipt atomically; a reader sees the old or the new whole file. */
+function replaceReceipt(sessionFile, receipt) {
+	ensureStateDir();
+	const temp = writeTempReceipt(sessionFile, receipt);
+	try {
+		renameSync(temp, sessionFile);
+	} catch (err) {
+		try {
+			unlinkSync(temp);
+		} catch {
+			/* ignore */
+		}
+		throw err;
+	}
 }
 
 function removeReceipt(sessionFile) {
@@ -561,6 +650,34 @@ function removeReceipt(sessionFile) {
 		unlinkSync(sessionFile);
 	} catch {
 		/* ignore */
+	}
+}
+
+/**
+ * A Stop takes the receipt by renaming it (atomic), so a duplicate Stop finds
+ * nothing left to record. "taken", "gone", or the errno that stopped it.
+ */
+function takeReceipt(sessionFile, closingFile) {
+	try {
+		renameSync(sessionFile, closingFile);
+		return "taken";
+	} catch (err) {
+		return err?.code === "ENOENT" ? "gone" : safeString(err?.code) || "unknown";
+	}
+}
+
+/**
+ * Put a taken receipt back after a failure so a later Stop can retry the same
+ * pair — unless a new turn has claimed the slot meanwhile, in which case it
+ * stays under its closing name for reconciliation. Returns where it now lives.
+ */
+function putBackReceipt(closingFile, sessionFile) {
+	if (existsSync(sessionFile)) return closingFile;
+	try {
+		renameSync(closingFile, sessionFile);
+		return sessionFile;
+	} catch {
+		return closingFile;
 	}
 }
 
@@ -592,41 +709,67 @@ async function handleUserPromptSubmit(payload, owner) {
 	const sessionId = owner.sessionId;
 	const sessionFile = sessionFileFor(sessionId);
 	const ttlHours = envNumber("EPOCH_LIFECYCLE_SESSION_TTL_HOURS", 12);
+	const base = { sessionId, cwd: owner.cwd, lifecycleClient: owner.client };
+	const pendingReceipt = () => ({ ...base, startedAt: new Date().toISOString() });
 
-	const previous = readReceipt(sessionFile);
-	if (previous.status === "unreadable") {
-		logEvent({ event: "session_unreadable", sessionId, hookEvent: "UserPromptSubmit" });
-	} else if (previous.status === "ok") {
-		const session = previous.session;
-		if (!isOwner(session, owner)) {
-			logEvent({
-				event: "skip_other_owner",
-				hookEvent: "UserPromptSubmit",
-				sessionId,
-				lifecycleClient: owner.client,
-			});
-			return;
+	// Claim the slot before spending an estimate: a pending receipt with no
+	// estimateId, created exclusively, is what overlapping Starts agree on.
+	let claimed = false;
+	let existing = readReceipt(sessionFile);
+	if (existing.status === "missing") {
+		claimed = claimReceipt(sessionFile, pendingReceipt());
+		if (!claimed) existing = readReceipt(sessionFile);
+	}
+
+	if (!claimed) {
+		if (existing.status === "unreadable") {
+			// Fail-safe: a receipt that cannot be read may be another process's
+			// write still in flight; it is never destroyed while it is young.
+			logEvent({ event: "session_unreadable", hookEvent: "UserPromptSubmit", sessionId });
+			if (Date.now() - existing.mtimeMs < PENDING_WINDOW_MS) return;
+			removeReceipt(sessionFile);
+			claimed = claimReceipt(sessionFile, pendingReceipt());
+			if (!claimed) return;
+		} else {
+			const session = existing.session;
+			if (!isOwner(session, owner)) {
+				logEvent({
+					event: "skip_other_owner",
+					hookEvent: "UserPromptSubmit",
+					sessionId,
+					lifecycleClient: owner.client,
+				});
+				return;
+			}
+			const ageMs = Date.now() - Date.parse(session.startedAt ?? "");
+			const fresh =
+				Number.isFinite(ageMs) && ageMs >= 0 && ageMs < ttlHours * 3_600_000;
+			const hasEstimate =
+				typeof session.estimateId === "string" && session.estimateId !== "";
+			if (fresh && hasEstimate) {
+				logEvent({
+					event: "skip_existing_session",
+					sessionId,
+					estimateId: session.estimateId,
+				});
+				return;
+			}
+			if (!hasEstimate && fresh && ageMs < PENDING_WINDOW_MS) {
+				// Another Start is mid-estimate for this very session.
+				logEvent({ event: "skip_pending_session", sessionId });
+				return;
+			}
+			logEvent({ event: "stale_session_replaced", sessionId });
+			removeReceipt(sessionFile);
+			claimed = claimReceipt(sessionFile, pendingReceipt());
+			if (!claimed) return;
 		}
-		const ageMs = Date.now() - Date.parse(session.startedAt ?? "");
-		if (
-			Number.isFinite(ageMs) &&
-			ageMs >= 0 &&
-			ageMs < ttlHours * 3_600_000 &&
-			typeof session.estimateId === "string" &&
-			session.estimateId
-		) {
-			logEvent({
-				event: "skip_existing_session",
-				sessionId,
-				estimateId: session.estimateId,
-			});
-			return;
-		}
-		logEvent({ event: "stale_session_replaced", sessionId });
 	}
 
 	const runtime = resolveEpochRuntime();
 	if (!runtime.ok) {
+		// Our own claim goes back with us, so the next prompt retries at once.
+		removeReceipt(sessionFile);
 		reportRuntimeFailure(runtime, sessionId);
 		return;
 	}
@@ -659,6 +802,7 @@ async function handleUserPromptSubmit(payload, owner) {
 			exitCode: result.exitCode,
 			stderr: detail,
 		});
+		removeReceipt(sessionFile);
 		return;
 	}
 
@@ -676,6 +820,7 @@ async function handleUserPromptSubmit(payload, owner) {
 			reason: "unparsable_output",
 			stdout: firstLine(result.stdout),
 		});
+		removeReceipt(sessionFile);
 		return;
 	}
 
@@ -691,22 +836,22 @@ async function handleUserPromptSubmit(payload, owner) {
 			cli: runtime.cli,
 			reason: "missing_feedback_ref",
 		});
+		removeReceipt(sessionFile);
 		return;
 	}
 
 	try {
-		writeReceipt(sessionFile, {
+		replaceReceipt(sessionFile, {
 			startedAt: new Date().toISOString(),
 			estimateId,
-			sessionId,
-			cwd: owner.cwd,
-			lifecycleClient: owner.client,
+			...base,
 			cli: runtime.cli,
 		});
 	} catch (err) {
 		loudError(
 			`could not write the session file ${sessionFile}: ${firstLine(String(err))}`,
 		);
+		removeReceipt(sessionFile);
 		return;
 	}
 
@@ -730,8 +875,9 @@ async function handleStop(payload, owner) {
 		return;
 	}
 	if (receipt.status === "unreadable") {
+		// Fail-safe: never destroy what could not be read; a Start replaces it
+		// once it is older than the pending window.
 		logEvent({ event: "session_unreadable", sessionId });
-		removeReceipt(sessionFile);
 		return;
 	}
 	const session = receipt.session;
@@ -742,6 +888,33 @@ async function handleStop(payload, owner) {
 			sessionId,
 			lifecycleClient: owner.client,
 		});
+		return;
+	}
+
+	const estimateId = typeof session.estimateId === "string" ? session.estimateId : "";
+	const ageMs = Date.now() - Date.parse(session.startedAt ?? "");
+	if (!estimateId && Number.isFinite(ageMs) && ageMs >= 0 && ageMs < PENDING_WINDOW_MS) {
+		// The estimate for this session is still being made.
+		logEvent({ event: "stop_before_estimate", sessionId });
+		return;
+	}
+
+	// Take the receipt before anything async: a duplicate Stop finds nothing.
+	const closingFile = closingFileFor(sessionId);
+	const taken = takeReceipt(sessionFile, closingFile);
+	if (taken === "gone") {
+		logEvent({ event: "stop_no_session", sessionId });
+		return;
+	}
+	if (taken !== "taken") {
+		loudError(`could not take the session receipt ${sessionFile}: ${taken}`);
+		logEvent({ event: "hook_failed", reason: "receipt_take_failed", sessionId, detail: taken });
+		return;
+	}
+
+	if (!estimateId) {
+		logEvent({ event: "session_skipped", sessionId, reason: "missing_estimate_id" });
+		removeReceipt(closingFile);
 		return;
 	}
 
@@ -760,21 +933,16 @@ async function handleStop(payload, owner) {
 				: null,
 			lifecycleClient: owner.client,
 		});
-		removeReceipt(sessionFile);
+		removeReceipt(closingFile);
 		return;
 	}
 
 	const actualHours = Math.round(elapsedHours * 100) / 100;
-	const estimateId = String(session.estimateId ?? "");
-	if (!estimateId) {
-		logEvent({ event: "session_skipped", sessionId, reason: "missing_estimate_id" });
-		removeReceipt(sessionFile);
-		return;
-	}
-
 	const runtime = resolveEpochRuntime();
 	if (!runtime.ok) {
-		reportRuntimeFailure(runtime, session.sessionId);
+		const at = putBackReceipt(closingFile, sessionFile);
+		reportRuntimeFailure(runtime, sessionId);
+		if (at !== sessionFile) logEvent({ event: "receipt_orphaned", sessionId, path: at });
 		return;
 	}
 
@@ -790,6 +958,7 @@ async function handleStop(payload, owner) {
 
 	if (result.exitCode !== 0) {
 		const detail = firstLine(result.stderr || result.stdout);
+		const at = putBackReceipt(closingFile, sessionFile);
 		loudError(
 			`record-actual failed (exit ${result.exitCode}) for ${estimateId} using ${runtime.cli}: ${detail || "no output"}`,
 		);
@@ -800,8 +969,9 @@ async function handleStop(payload, owner) {
 			cli: runtime.cli,
 			exitCode: result.exitCode,
 			stderr: detail,
+			receipt: at === sessionFile ? "restored" : "closing",
 		});
-		// Keep the session file: the next Stop may retry the same pair.
+		// Keep the receipt: the next Stop may retry the same pair.
 		return;
 	}
 
@@ -811,7 +981,7 @@ async function handleStop(payload, owner) {
 		estimateId,
 		elapsedHours: actualHours,
 	});
-	removeReceipt(sessionFile);
+	removeReceipt(closingFile);
 }
 
 async function main() {
