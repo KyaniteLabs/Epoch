@@ -2044,6 +2044,98 @@ describe("concurrency, atomicity and custody", () => {
 			expect(events.map((event) => event["event"])).toEqual(["estimate_failed", "receipt_take_mismatch"]);
 			expect(events[1]).toMatchObject({ reason: "not_this_claim", action: "put_back" });
 		}, 30_000);
+
+		it("a duplicate Start inside the final-publication gap yields to the fence: one estimate, the first Start's receipt published", () => {
+			const fx = raceFixture({ distinctEstimateIds: true });
+			// Injected after the finalizing Start has taken its own claim and
+			// before it publishes: the active name is empty at that instant. A
+			// full duplicate Start runs to completion inside it.
+			const GAP_ANCHOR =
+				"\t\tif (outcome !== \"removed\") return orphanFinalReceipt(sessionId, receipt, bytes);";
+			const DUPLICATE_START = [
+				"if (process.env.TEST_INTERLEAVE_DUPLICATE_START) {",
+				'	const __cp = await import("node:child_process");',
+				'	const __url = await import("node:url");',
+				"	__cp.spawnSync(",
+				"		process.execPath,",
+				'		[__url.fileURLToPath(import.meta.url), "UserPromptSubmit"],',
+				"		{",
+				'			input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: sessionId, cwd: receipt.cwd, prompt: "hello" }),',
+				"			env: process.env,",
+				'			encoding: "utf8",',
+				"			timeout: 30000,",
+				"		},",
+				"	);",
+				"}",
+			].join("\n");
+			const hookPath = writeHook(join(fx.home, "hook-gap"), {
+				pin: pinFor(fx.stubRoot),
+				interleave: { anchor: GAP_ANCHOR, injected: DUPLICATE_START },
+			});
+			const start = runHook(
+				hookPath,
+				{ ...fx.env, TEST_INTERLEAVE_DUPLICATE_START: "1" },
+				codexPayload("UserPromptSubmit", "s1", fx.home),
+			);
+			expect(start.status, start.stderr).toBe(0);
+			// The duplicate released its claim and spent nothing; the first
+			// Start's final receipt holds the slot; no fence, no orphan remains.
+			expect(calls(fx.callsPath).map((call) => call.args[0])).toEqual(["pert-estimate"]);
+			expect(receiptNames(fx.dataDir)).toEqual(["active-s1.json"]);
+			expect(JSON.parse(readReceipt(fx.dataDir, "s1"))["estimateId"]).toBe("synthetic-id-1");
+			const events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"])).toEqual([
+				"skip_pending_session",
+				"session_started",
+			]);
+			expect(events[0]).toMatchObject({ sessionId: "s1", reason: "finalizing" });
+			expect(events[1]).toMatchObject({ estimateId: "synthetic-id-1" });
+			expect(events[1]).not.toHaveProperty("receipt");
+		}, 30_000);
+
+		it("late finalization when the newer slot was freed: the old estimate's receipt never becomes current", async () => {
+			const fx = raceFixture({ pertDelayMs: 1500, distinctEstimateIds: true });
+			const start = startHook(fx.hookPath, fx.env, codexPayload("UserPromptSubmit", "s1", fx.home));
+			await waitFor(
+				() => existsSync(receiptPath(fx.dataDir, "s1")) && calls(fx.callsPath).length === 1,
+				"the claim and the CLI call",
+			);
+			// The claim is displaced by a later turn's receipt, which is then
+			// finalized and gone before this Start's estimate returns.
+			renameSync(receiptPath(fx.dataDir, "s1"), join(fx.home, "displaced-claim.json"));
+			writeReceipt(fx.dataDir, "s1", laterReceipt(fx, "later-turn", 1));
+			renameSync(receiptPath(fx.dataDir, "s1"), join(fx.home, "later-turn-taken.json"));
+			const done = await start.done;
+			expect(done.status, done.stderr).toBe(0);
+			// The slot stays empty; the late final receipt is whole under a
+			// closing name and the ledger names both.
+			expect(receiptNames(fx.dataDir).filter((name) => name.startsWith("active-"))).toEqual([]);
+			const closings = closingNames(fx.dataDir);
+			expect(closings).toHaveLength(1);
+			expect(closingReceipt(fx.dataDir, closings[0] as string)["estimateId"]).toBe("synthetic-id-1");
+			const events = readJsonl(fx.log);
+			expect(events.map((event) => event["event"])).toEqual([
+				"receipt_take_mismatch",
+				"receipt_orphaned",
+				"session_started",
+			]);
+			expect(events[0]).toMatchObject({
+				expected: expect.stringMatching(/^claim \d+-[0-9a-z]{1,8}$/),
+				found: "missing",
+				reason: "claim_gone",
+				action: "none",
+			});
+			expect(events[2]).toMatchObject({ estimateId: "synthetic-id-1", receipt: "closing" });
+			// The next Stop finds no pair to record and clears the orphan.
+			const stop = await spawnHook(fx.hookPath, fx.env, codexPayload("Stop", "s1", fx.home));
+			expect(stop.status, stop.stderr).toBe(0);
+			expect(readJsonl(fx.log).map((event) => event["event"]).slice(3)).toEqual([
+				"stop_no_session",
+				"session_skipped",
+			]);
+			expect(receiptNames(fx.dataDir)).toEqual([]);
+			expect(recordCalls(fx.callsPath)).toEqual([]);
+		}, 30_000);
 		});
 	});
 });

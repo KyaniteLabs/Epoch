@@ -51,6 +51,21 @@
 //   under a `closing_orphan` ledger line. No process renames onto or removes
 //   a receipt it did not create, except that reconciliation.
 //
+//   The handover from a Start's pending claim to its final receipt cannot be
+//   one atomic step (link() refuses an occupied name, rename() replaces
+//   unconditionally), so the Start raises a fence — inflight-<id>-<claim>.json
+//   — before it takes its own claim and removes it once the final receipt is
+//   published or orphaned. A Start that finds the slot empty while a young
+//   fence whose process is alive exists is in that instant: it yields
+//   (`skip_pending_session`) and spends nothing; a claim that landed in the
+//   instant is released again when its owner sees the fence, and the
+//   finalizing Start retries its exclusive publish briefly for that release.
+//   A fence whose process is gone, or older than the pending window, is a
+//   leftover and is removed. A final receipt is published only after the
+//   Start's own claim was taken and found to carry its id — never into a slot
+//   a later turn owns or has freed, where it would make an old estimate
+//   current.
+//
 // Kimi hold:
 //   KIMI_NATIVE_CONTRACT_VERIFIED is a source constant set to false. While it
 //   is false, every Kimi event (client_type kimi_code_cli / kimi_code_desktop /
@@ -163,6 +178,14 @@ const PENDING_WINDOW_MS = 5 * 60_000;
 // process is alive is a Stop in flight, never a leftover to reconcile.
 const CLOSING_WINDOW_MS = 5 * 60_000;
 const CLOSING_PREFIX = "closing-";
+// A Start finalizing its claim raises a fence (inflight-<id>-<claim>.json)
+// before taking that claim, see the header. The final receipt is published
+// exclusively right after; a refusal is retried this often, with this pause,
+// so a duplicate Start that claimed in the empty instant can release its
+// claim when it sees the fence.
+const FENCE_PREFIX = "inflight-";
+const FINAL_PUBLISH_ATTEMPTS = 20;
+const FINAL_PUBLISH_DELAY_MS = 50;
 
 // Kimi hold — see the header. Change only with a source-level decision backed
 // by a native Kimi canary (Security requirement D, card t_39b11886).
@@ -188,7 +211,11 @@ const CLI_ENV_PASSTHROUGH = [
 // ---------------------------------------------------------------------------
 // Runtime pin — @kyanitelabs/epoch 0.8.0.
 //
-// The hook executes ONLY these bytes. Provenance, measured independently by
+// These are the bytes the hook content-pins. What that means, exactly (see
+// the header): package.json and every file under dist/ must hash to the
+// values below before anything runs; the dependencies the CLI resolves from
+// at run time are custody-checked — owner and mode — and are NOT hashed.
+// Provenance, measured independently by
 // three seats on card t_39b11886 (comments 25137, 25150, 25152) and reproduced
 // for this pin: npm registry tarball (184,159 bytes) sha256 below, npm
 // integrity and sha1 as published, annotated tag v0.8.0 → release commit
@@ -1032,30 +1059,107 @@ function abandonClaim(sessionFile, sessionId, identity) {
  * Replace this Start's own pending claim with the final receipt. The claim is
  * taken by rename and removed only when it carries this process's claim id;
  * the final receipt is then published exclusively, never renamed onto the
- * name. When a later turn holds the slot instead, that receipt is preserved
- * and the final receipt stays under a closing name, like any orphaned one,
- * with a `receipt_orphaned` line. Returns the active path or the closing path.
+ * name. When a later turn holds the slot instead, or the claim was displaced
+ * and the slot is empty, the final receipt does not take the slot — that
+ * would make an old estimate current — and it stays under a closing name,
+ * like any orphaned one, with a `receipt_orphaned` line. Returns the active
+ * path or the closing path.
  */
-function publishFinalReceipt(sessionFile, sessionId, identity, receipt) {
-	if (takeOwnClaim(sessionFile, sessionId, identity) === "gone") {
-		logTakeMismatch(
-			"UserPromptSubmit",
-			sessionId,
-			`claim ${identity.claimId}`,
-			readReceipt(sessionFile),
-			"claim_gone",
-			"none",
-			sessionFile,
-		);
-	}
+async function publishFinalReceipt(sessionFile, sessionId, identity, receipt) {
 	const bytes = JSON.stringify(receipt, null, 2);
-	if (publishExclusive(sessionFile, bytes)) return sessionFile;
-	// The slot was taken between the take and the publish: keep the final
-	// receipt whole under its own closing name; the next event reconciles it.
+	raiseFence(sessionId, identity);
+	try {
+		const outcome = takeOwnClaim(sessionFile, sessionId, identity);
+		if (outcome === "gone") {
+			logTakeMismatch(
+				"UserPromptSubmit",
+				sessionId,
+				`claim ${identity.claimId}`,
+				readReceipt(sessionFile),
+				"claim_gone",
+				"none",
+				sessionFile,
+			);
+		}
+		if (outcome !== "removed") return orphanFinalReceipt(sessionId, receipt, bytes);
+		// A duplicate Start that claimed in the instant the slot was empty
+		// releases its claim when it sees the fence; a refusal is retried
+		// briefly for that release before the receipt is orphaned.
+		for (let attempt = 1; attempt <= FINAL_PUBLISH_ATTEMPTS; attempt++) {
+			if (publishExclusive(sessionFile, bytes)) return sessionFile;
+			if (attempt < FINAL_PUBLISH_ATTEMPTS)
+				await new Promise((resolve) => setTimeout(resolve, FINAL_PUBLISH_DELAY_MS));
+		}
+		return orphanFinalReceipt(sessionId, receipt, bytes);
+	} finally {
+		lowerFence(sessionId, identity);
+	}
+}
+
+function orphanFinalReceipt(sessionId, receipt, bytes) {
+	// The final receipt stays whole under its own closing name; the next event
+	// reconciles it.
 	const orphan = closingFileFor(sessionId);
 	writeFileSync(orphan, bytes, { mode: FILE_MODE, flag: "wx" });
 	logEvent({ event: "receipt_orphaned", sessionId, estimateId: receipt.estimateId, path: orphan });
 	return orphan;
+}
+
+function fenceFileFor(sessionId, claimId) {
+	return join(LOG_DIR, `${FENCE_PREFIX}${safeSessionId(sessionId)}-${claimId}.json`);
+}
+
+/** The in-flight fence for this Start's claim, raised before the claim is taken. */
+function raiseFence(sessionId, identity) {
+	ensureStateDir();
+	try {
+		writeFileSync(
+			fenceFileFor(sessionId, identity.claimId),
+			JSON.stringify({ sessionId, claimId: identity.claimId, pid: process.pid, at: new Date().toISOString() }),
+			{ mode: FILE_MODE, flag: "wx" },
+		);
+	} catch {
+		/* a fence of ours already stands, or cannot be written: the claim id still guards the slot */
+	}
+}
+
+function lowerFence(sessionId, identity) {
+	removeReceipt(fenceFileFor(sessionId, identity.claimId));
+}
+
+/**
+ * The fence of a Start finalizing this session's claim right now — younger
+ * than the pending window and its process alive — or null. Between that
+ * Start's take of its own claim and the publish of its final receipt the
+ * active name is empty for an instant; a Start that sees the fence yields
+ * instead of claiming the slot. A fence whose process is gone, or older than
+ * the window (a CLI call is capped far below it), is a leftover and is
+ * removed; its name is unique to the claim that raised it.
+ */
+function activeFence(sessionId) {
+	const prefix = `${FENCE_PREFIX}${safeSessionId(sessionId)}-`;
+	try {
+		for (const name of readdirSync(LOG_DIR)) {
+			if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
+			const path = join(LOG_DIR, name);
+			let pid = 0;
+			let atMs = Number.NaN;
+			try {
+				const fence = JSON.parse(readFileSync(path, "utf8"));
+				pid = Number(fence?.pid);
+				atMs = Date.parse(fence?.at ?? "");
+			} catch {
+				/* unreadable: judged by mtime below */
+			}
+			if (!Number.isFinite(atMs)) atMs = statSync(path).mtimeMs;
+			if (Date.now() - atMs < PENDING_WINDOW_MS && pid > 0 && processAlive(pid))
+				return path;
+			removeReceipt(path);
+		}
+	} catch {
+		/* ignore */
+	}
+	return null;
 }
 
 /** Whether a process with this pid exists, ours or another user's. */
@@ -1374,6 +1478,14 @@ async function startTurn(owner) {
 			if (!claimed) return;
 		}
 	}
+	// Claimed. If another Start is finalizing this very session's claim, the
+	// slot was empty only for the instant of its handover: release this claim
+	// rather than spend a second estimate for the same turn.
+	if (activeFence(sessionId)) {
+		abandonClaim(sessionFile, sessionId, claimIdentity(sessionFile, claimId));
+		logEvent({ event: "skip_pending_session", sessionId, reason: "finalizing" });
+		return;
+	}
 	const identity = claimIdentity(sessionFile, claimId);
 
 	const runtime = resolveEpochRuntime();
@@ -1458,7 +1570,7 @@ async function startTurn(owner) {
 	};
 	let at;
 	try {
-		at = publishFinalReceipt(sessionFile, sessionId, identity, receipt);
+		at = await publishFinalReceipt(sessionFile, sessionId, identity, receipt);
 	} catch (err) {
 		loudError(
 			`could not write the session file ${sessionFile}: ${firstLine(String(err))}`,
