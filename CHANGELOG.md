@@ -20,11 +20,11 @@ The Hermes plugin's calibration release: a redesigned Desktop page that reads Ka
 - A branded empty panel makes the hint syntax the next action. A board that cannot be read shows its cause, the fix and Retry in place. While a forecast runs, placeholders hold the shape of the loaded page.
 - Dark, light and empty screenshots are in `plugins/epoch-hermes/docs/`, rendered headlessly from sample data by `scripts/desktop-preview/render.mjs`, which also measures the layout. Design notes and measured contrast: `plugins/epoch-hermes/docs/DESIGN-PREFLIGHT.md`.
 
-### fix: the Desktop backend reads Kanban through Hermes' public plugin surface only
+### fix: the Desktop page reads Kanban across active boards in read-only mode
 
-- `dashboard/plugin_api.py` reached into three Hermes internals to list boards and read cards. It now calls `ctx.dispatch_tool` with `kanban_list` and `kanban_show`, the same path the hooks use, so `hermes plugins validate` reports no private core imports (catalog rule 9).
-- Hermes has no public way to list boards. The page lists the default board, every board Epoch has estimated on, and any board named in the new `boards` setting. A board that cannot be read is named with its fix instead of being dropped.
-- A card's body is read only when its title carries no hint. `kanban_list` returns at most 200 cards per status.
+- The hooks use the public `ctx.dispatch_tool` API for `kanban_show` and `kanban_comment`. The Desktop page uses Hermes' internal Kanban modules to discover active boards and read cards before tool discovery. SQLite enforces read-only access.
+- The picker shows up to 200 open cards across readable boards, displays the full count when capped, and shows read failures with a Retry control.
+- `hermes plugins validate` passes with 0 errors and 1 Catalog Rule 9 warning. The [plugin README](plugins/epoch-hermes/README.md#epoch-for-hermes-native-plugin) documents the Desktop dependency.
 - The manifest description now names `epoch_show` and `on_kanban_dispatch_tick`, and the npm pin is `@kyanitelabs/epoch@0.9.0` everywhere.
 
 - Hermes plugin demo: `python plugins/epoch-hermes/scripts/demo.py` posts a P50/P90 Kanban comment through the claim and complete hooks and finishes in under 90 seconds, without a Hermes gateway or `npx`. Catalog PR text for Simon is in `docs/catalog-pr.md`.

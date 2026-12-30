@@ -32,6 +32,8 @@ const EVERY = m => [
 ]
 const CHECKS = {
   data: m => [...EVERY(m), ['no dead space under the last row', m.voidBelow <= 8], ['the chart takes the leftover height', m.chartBox && m.chartBox[1] >= 240],
+    ['in-range bars meet 3:1 contrast', m.barContrast?.['in-range'] >= 3],
+    ['tail bars meet 3:1 contrast', m.barContrast?.tail >= 3],
     ['five percentile tiles', m.tiles === 5], ['settings closed until asked for', m.settingsToggle === true && m.settingsOpen === false],
     ['tile row height', m.tilesBox >= 70 && m.tilesBox <= 130]],
   empty: m => [...EVERY(m), ['branded empty panel with the hint', m.emptyTitle === 'No open Kanban cards.' && m.hintShown],
@@ -112,6 +114,10 @@ const main = async () => {
       failed += bad.length
       console.log(`${bad.length ? '✖' : '✓'} ${theme}/${state}  viewport: ${m.viewport.join('x')}  void below last row: ${m.voidBelow}px  chart: ${m.chartBox?.join('x')}  `
         + `fonts: ${m.fonts.join(' + ') || 'none'}  ink: ${m.ink}`)
+      if (m.barContrast) {
+        console.log(`    Bar contrast: ${Object.entries(m.barContrast).map(([range, ratio]) =>
+          `${range} ${ratio?.toFixed(2) ?? 'missing'}:1`).join(', ')}`)
+      }
       for (const [name] of bad) console.log(`    ✗ ${name}`)
       const shot = shotsFor(theme).find(([, s]) => s === state)
       if (shot && shots) {

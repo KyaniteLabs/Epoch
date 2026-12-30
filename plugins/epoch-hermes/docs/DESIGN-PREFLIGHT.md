@@ -43,7 +43,8 @@ How to read the ribbon: each tick is 2% of the runs. The light band from P10 to 
 
 | Surface | Convention | Status |
 |---|---|---|
-| Hermes Desktop plugin pane | Colours from the pane's `--ui-*` tokens; fonts embedded in the page; no reach into the app's own markup | kept; `hermes plugins validate` reports 0 errors and 0 warnings |
+| Hermes Desktop plugin pane | Colours from the pane's `--ui-*` tokens and fonts embedded in the page | Uses the pane's own markup |
+| Hermes Kanban access | Hooks call public `ctx.dispatch_tool` with `kanban_show` and `kanban_comment`. The Desktop uses Hermes' internal Kanban modules to read multiple boards through read-only SQLite, including before tool discovery. | `hermes plugins validate` passes with 0 errors and 1 Catalog Rule 9 warning, documented in the [plugin README](../README.md). |
 | Layout | With data the page fills 1440×900: the chart takes the height left under the forecast, the tiles and two cards | measured by `scripts/desktop-preview`: 0 px under the last row |
 | States | A branded empty panel with the hint syntax as the next action; no chart settings until there is a chart; board errors in place with the cause, the fix and Retry; placeholders in the shape of the loaded page | `tests/test_pane_events.mjs`, `scripts/desktop-preview/render.mjs` |
 
@@ -62,5 +63,12 @@ Contrast of text on the card tint, computed from the preview's token values (`sc
 | Green text (a sooner estimate) | 4.82:1 | 6.50:1 |
 
 The red and green text colours lean 20% toward the theme's text colour. The app's status tokens alone measure 4.39:1 and 3.74:1 on the light card.
+
+The headless preview measures the minimum contrast of the default histogram bars against the card tint and the P50–P90 shading wherever they overlap. Both bar groups meet the 3:1 non-text contrast threshold in the preview themes.
+
+| Histogram bars | Light | Dark |
+|---|---|---|
+| In-range | 3.86:1 | 4.29:1 |
+| Tail | 3.47:1 | 3.77:1 |
 
 **Assumption:** the preview's dark seeds stand in for a Desktop dark theme, which the app sets at runtime, so the ratios move a little with the theme a person picks.

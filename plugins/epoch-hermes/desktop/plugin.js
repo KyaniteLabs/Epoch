@@ -390,10 +390,9 @@ function Chart({ f, s, title }) {
     grid.push(h('line', { key: 'gx' + v, x1: x(v), x2: x(v), y1: T, y2: T + ih, stroke: 'var(--ui-stroke-tertiary)', strokeDasharray: '2 4' }))
     grid.push(h('text', { key: 'tx' + v, x: x(v), y: H - B + 18, textAnchor: 'middle' }, fmt(v, s) + us))
   }
+  const shade = band ? h('rect', { className: 'ep-chart-band', x: x(Q.p50), y: T,
+    width: Math.max(0, x(Q.p90) - x(Q.p50)), height: ih, fill: mix(10) }) : null
   const marks = []
-  if (band) {
-    marks.push(h('rect', { key: 'band', x: x(Q.p50), y: T, width: Math.max(0, x(Q.p90) - x(Q.p50)), height: ih, fill: mix(10) }))
-  }
   let heading, foot
   const body = []
   if (s.view === 'bars') {
@@ -408,10 +407,12 @@ function Chart({ f, s, title }) {
     }
     d.counts.forEach((c, i) => {
       const a = d.edges[i], b = d.edges[i + 1], strong = inRange(a, b)
-      const fill = s.shape === 'outline' ? 'transparent' : s.shape === 'solid' ? mix(strong ? 100 : 55) : mix(strong ? 68 : 38)
+      const colour = s.shape === 'soft' ? mix(strong ? 92 : 76) : mix(strong ? 100 : 84)
       body.push(h('rect', {
-        key: 'b' + i, x: x(a) + 1, y: y(c), width: Math.max(1, x(b) - x(a) - 2), height: T + ih - y(c), rx: 2.5, fill,
-        stroke: s.shape === 'outline' ? mix(strong ? 100 : 55) : 'none', strokeWidth: 1.5, style: { cursor: 'crosshair' },
+        key: 'b' + i, 'data-range': strong ? 'in-range' : 'tail',
+        x: x(a) + 1, y: y(c), width: Math.max(1, x(b) - x(a) - 2), height: T + ih - y(c), rx: 2.5,
+        fill: s.shape === 'outline' ? 'transparent' : colour,
+        stroke: s.shape === 'outline' ? colour : 'none', strokeWidth: 1.5, style: { cursor: 'crosshair' },
         onMouseMove: e => show(e, `${fmt(a, s)}–${fmt(b, s)}${us} · ${c} runs (${((c / total) * 100).toFixed(1)}%)`),
         onMouseLeave: hide
       }))
@@ -483,7 +484,7 @@ function Chart({ f, s, title }) {
       h(Settings, { s, f, title })) : null,
     h('div', { className: 'ep-chart', ref: box },
       h('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${heading}. P50 ${fmt(Q.p50, s)}${us}, P90 ${fmt(Q.p90, s)}${us}.` },
-        h('g', null, grid), h('g', null, body), h('g', null, marks)),
+        shade, h('g', null, grid), h('g', null, body), h('g', null, marks)),
       tip ? h('div', { className: 'ep-tip', style: { left: tip.x, top: tip.y } }, tip.text) : null),
     h('div', { className: 'ep-foot' }, h('span', null, foot),
       h('span', null, band ? 'Shaded: the likely range, P50 to P90 · ' : '', 'Simulated spread, not observed outcomes')))
@@ -549,23 +550,33 @@ function Risks({ f, s }) {
 
 function History({ items, s }) {
   const us = unitOf(s).short
-  const cmax = Math.max(0.1, ...items.flatMap(c => [c.p90_days || c.p50_days, c.actual_days])) * 1.08
+  const runs = items.map(c => ({
+    ...c, p90: Number.isFinite(c.p90_days) && c.p90_days > 0 && c.p90_days >= c.p50_days ? c.p90_days : null
+  }))
+  const cmax = Math.max(0.1, ...runs.flatMap(c => [c.p50_days, c.p90, c.actual_days])) * 1.08
+  const hasRange = runs.some(c => c.p90 !== null)
+  const hasP50Only = runs.some(c => c.p90 === null)
   const sx = v => 4 + (v / cmax) * 112
   return h('section', { className: 'ep-card' },
     h('div', { className: 'ep-chead' }, h('h3', null, 'Estimate vs actual')),
     h('div', { className: 'ep-list' },
       items.length
-        ? h('div', { className: 'ep-cal' }, items.map((c, i) => {
-          const p90 = c.p90_days != null ? c.p90_days : c.p50_days, late = c.actual_days > p90
+        ? h('div', { className: 'ep-cal' }, runs.map((c, i) => {
+          const p90 = c.p90, late = p90 !== null && c.actual_days > p90
+          const label = [`P50 ${fmt(c.p50_days, s)}${us}`, p90 === null ? null : `P90 ${fmt(p90, s)}${us}`,
+            `actual ${fmt(c.actual_days, s)}${us}`].filter(Boolean).join(', ')
           return h('div', { key: i, className: 'row' },
             h('span', { title: c.name }, c.name),
-            h('svg', { viewBox: '0 0 120 14', role: 'img', 'aria-label': `P50 ${fmt(c.p50_days, s)}${us}, P90 ${fmt(p90, s)}${us}, actual ${fmt(c.actual_days, s)}${us}` },
+            h('svg', { viewBox: '0 0 120 14', role: 'img', 'aria-label': label },
               h('line', { x1: 4, x2: 116, y1: 7, y2: 7, stroke: 'var(--ui-stroke-tertiary)' }),
-              h('rect', { x: sx(c.p50_days), y: 3, width: Math.max(2, sx(p90) - sx(c.p50_days)), height: 8, rx: 3, fill: mix(45) }),
+              p90 === null
+                ? h('line', { x1: sx(c.p50_days), x2: sx(c.p50_days), y1: 3, y2: 11, stroke: 'var(--ui-accent)', strokeWidth: 2 })
+                : h('rect', { x: sx(c.p50_days), y: 3, width: Math.max(2, sx(p90) - sx(c.p50_days)), height: 8, rx: 3, fill: mix(45) }),
               h('circle', { cx: sx(c.actual_days), cy: 7, r: 3.6, fill: late ? 'var(--ui-red)' : 'var(--ui-text-primary)' })))
         }))
         : h('p', { className: 'ep-muted' }, 'Shows up once Epoch has recorded how long finished cards really took.')),
-    items.length ? h('div', { className: 'ep-foot' }, h('span', null, 'Bar: P50 to P90 · dot: what it really took')) : null)
+    items.length ? h('div', { className: 'ep-foot' }, h('span', null,
+      hasRange ? 'Bar: P50 to P90 · ' : '', hasP50Only ? 'Tick: P50 · ' : '', 'Dot: what it really took')) : null)
 }
 
 // ---------------------------------------------------------------------------- states

@@ -395,6 +395,27 @@ test('P90 history uses only runs with a finite positive P90 estimate', async () 
   h.unmount(); h.dispose()
 })
 
+test('history plots P50 and actual when P90 is missing or invalid', async () => {
+  const h = await harness({ badges: false })
+  await loaded(h, { history: [
+    { name: 'P50 only', p50_days: 1, actual_days: 3 },
+    { name: 'Invalid P90', p50_days: 1, p90_days: -2, actual_days: 3 },
+    { name: 'Late run', p50_days: 1, p90_days: 2, actual_days: 3 },
+  ] })
+  const plots = h.child('History').filter(n => n.type === 'svg')
+  assert.equal(plots.length, 3)
+  for (const plot of plots.slice(0, 2)) {
+    const nodes = h.walk(plot)
+    assert.equal(plot.props['aria-label'], 'P50 1.0d, actual 3.0d')
+    assert.equal(nodes.find(n => n.type === 'circle').props.fill, 'var(--ui-text-primary)')
+    assert.equal(nodes.filter(n => n.type === 'line').length, 2)
+    assert.ok(!nodes.some(n => n.type === 'rect'))
+  }
+  assert.equal(plots[2].props['aria-label'], 'P50 1.0d, P90 2.0d, actual 3.0d')
+  assert.equal(h.walk(plots[2]).find(n => n.type === 'circle').props.fill, 'var(--ui-red)')
+  h.unmount(); h.dispose()
+})
+
 test('posted comparisons agree with the displayed hours or days', async () => {
   const h = await harness({ badges: false })
   await loaded(h)

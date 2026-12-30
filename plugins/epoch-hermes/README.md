@@ -22,7 +22,8 @@ P50/P90 estimates on your Hermes Kanban board, calibrated against the actuals yo
 > before tool discovery and leave card status and events untouched. The picker shows
 > up to 200 open cards, displays the total when more are available, and reports read
 > failures with Retry. The hooks use the public `ctx.dispatch_tool` API for
-> `kanban_show` and `kanban_comment`.
+> `kanban_show` and `kanban_comment`. `hermes plugins validate` passes with 0 errors
+> and 1 Catalog Rule 9 warning for the Desktop dependency.
 
 | Surface | What it does |
 |---|---|
@@ -150,11 +151,11 @@ plugin, ledger and Epoch CLI stay on the Hermes host.
   the run. If that profile does not enable the plugin, the run's actual would never be recorded.
   So at load, on new claims and on dispatcher ticks at most every 10 minutes, the plugin checks up to 25 unrecorded
   runs against the board, logs a WARNING for each one that completed, and records it.
-- **Public Hermes surface only.** Board reads and writes go through `ctx.dispatch_tool`
-  (`kanban_show`, `kanban_comment`, and `kanban_list` for the Desktop page's card list). Background
-  threads run under `contextvars.copy_context()`, so the event's profile settings and state follow
-  the job. The plugin imports no Hermes internal; `hermes plugins validate` reports no private core
-  imports.
+- **Hermes Kanban access.** Hooks use public `ctx.dispatch_tool` calls for `kanban_show` and
+  `kanban_comment`. Background threads run under `contextvars.copy_context()`, so the event's
+  profile settings and state follow the job. The Desktop page uses Hermes' internal Kanban modules
+  to read multiple boards through read-only SQLite, including on a cold start before tool discovery.
+  `hermes plugins validate` passes with 0 errors and 1 documented Catalog Rule 9 warning.
 
 ## Demo
 
@@ -164,7 +165,7 @@ python plugins/epoch-hermes/scripts/demo.py
 
 Drives the real `kanban_task_claimed` and `kanban_task_completed` hooks against an in-memory board and prints the P50/P90 card plus the wall-clock actual. It finishes in under 90 seconds. `HERMES_HOME` and the ledger are temporary directories created for that run. The script does not install Hermes, run `hermes update`, restart a gateway, or call `npx`. With `dist/index.js` built it uses that local CLI; otherwise it uses `tests/fake_epoch.py` and says so. Set `EPOCH_DEMO_COMMAND` to a local `epoch` binary to override.
 
-The catalog PR text for Simon is [`docs/catalog-pr.md`](../../docs/catalog-pr.md). The plugin does not need a credential: Kanban goes through `ctx.dispatch_tool`, and `requires_env` is empty.
+The catalog PR text for Simon is [`docs/catalog-pr.md`](../../docs/catalog-pr.md). Kanban access uses the local Hermes host, and `requires_env` is empty.
 
 ## Tests
 

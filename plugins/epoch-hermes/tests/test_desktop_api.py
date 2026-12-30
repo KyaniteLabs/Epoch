@@ -373,6 +373,34 @@ def test_badges_take_the_newest_run(env):
                    "t_b": {"board": "ops", "p50_hours": 1.0, "p90_hours": 2.0}}
 
 
+def test_badges_normalize_board_before_deduplicating_and_keep_posted_estimate(env):
+    from hermes_cli import kanban_db_boards as boards
+
+    boards.create_board("north_ops")
+    task = tid(env.card("Ship epoch: 8/16/40h", board="north_ops"))
+    bindings = {
+        f"north_ops:{task}:1": {"estimate_comment_body": "P50 3.0h · P90 5.0h"},
+        f"North_Ops:{task}:2": {"estimate_comment_body": "P50 4.0h · P90 6.5h"},
+    }
+    (env.ledger / env.plugin.BINDINGS_FILE).write_text(json.dumps(bindings))
+    expected = {"board": "north_ops", "p50_hours": 4.0, "p90_hours": 6.5}
+    assert env.client.get("/api/plugins/epoch/badges").json()["tasks"] == {task: expected}
+    forecast = env.client.get("/api/plugins/epoch/forecast", params={"board": "north_ops", "task_id": task})
+    assert forecast.json()["posted"] == expected
+
+
+def test_badges_ignore_invalid_board_slugs(env):
+    bindings = {
+        "default:t_a:1": {"estimate_comment_body": "P50 1.0h · P90 2.0h"},
+        "bad/slug:t_a:2": {"estimate_comment_body": "P50 3.0h · P90 4.0h"},
+        "bad/slug:t_b:1": {"estimate_comment_body": "P50 5.0h · P90 6.0h"},
+    }
+    (env.ledger / env.plugin.BINDINGS_FILE).write_text(json.dumps(bindings))
+    assert env.client.get("/api/plugins/epoch/badges").json()["tasks"] == {
+        "t_a": {"board": "default", "p50_hours": 1.0, "p90_hours": 2.0},
+    }
+
+
 def test_badge_regex_matches_what_the_plugin_posts(env):
     settings = env.api._settings(env.plugin)
     out = env.plugin._monte_carlo("Ship", {"optimistic": 8.0, "most_likely": 16.0, "pessimistic": 40.0}, "hint", settings)

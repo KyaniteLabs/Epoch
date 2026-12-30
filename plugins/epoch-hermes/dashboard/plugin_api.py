@@ -295,11 +295,14 @@ def read_badges(bindings_path: Path) -> Dict[str, Dict[str, Any]]:
     boards: Dict[str, set] = {}
     if not isinstance(data, dict):
         return {}
+    db, _, _ = _kanban_modules()
     for key, val in data.items():
         if not isinstance(val, dict) or key.count(":") < 2:
             continue
         board, rest = key.split(":", 1)
-        if board == "-":
+        try:
+            board = db._require_slug(board)
+        except ValueError:
             continue  # Legacy bindings can have no board.
         task_id, run = rest.rsplit(":", 1)
         m = _BODY_PCT_RE.search(str(val.get("estimate_comment_body") or ""))
