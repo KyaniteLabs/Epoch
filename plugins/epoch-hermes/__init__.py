@@ -106,7 +106,6 @@ DEFAULTS: Dict[str, Any] = {
     "epoch_data_dir": "",
     # Comma-separated extra board slugs for the Desktop page. The default board and every board Epoch
     # has estimated on are always listed; Hermes has no public way to enumerate the rest.
-    "boards": "",
     "comment_on_claim": True,
     "record_actuals": True,
     "iterations": 5000,

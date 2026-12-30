@@ -210,31 +210,33 @@ function loadSettings(ctx) {
 
 const hueOf = s => (s.colour === 'custom' ? s.custom : s.colour === 'ink' ? 'var(--ui-text-primary)' : 'var(--ui-accent)')
 
+function claimNote(days, postedHours, s) {
+  const us = unitOf(s).short
+  const was = fmt(postedHours / DAY_HOURS, s)
+  const d = Number(fmt(days, s)) - Number(was)
+  if (d === 0) return { tone: '', text: `Same as the ${was}${us} posted on claim` }
+  const change = fmt(Math.abs(d) / unitOf(s).k, s)
+  return { tone: d > 0 ? 'up' : 'down', text: `${d > 0 ? '+' : '-'}${change}${us} since the ${was}${us} posted on claim` }
+}
+
 // What a percentile tile says under its number: a comparison where there is one to make (the estimate
 // posted on claim, or how recorded runs actually went), and otherwise how to read the percentile.
 function tileNote(k, Q, posted, hist, s) {
-  const us = unitOf(s).short
-  const runs = (hist || []).filter(c => c && c.p50_days > 0 && c.actual_days > 0)
-  if (k === 'p50' && posted && posted.p50_hours > 0) {
-    const d = Q.p50 - posted.p50_hours / DAY_HOURS
-    const was = `${fmt(posted.p50_hours / DAY_HOURS, s)}${us}`
-    if (Math.abs(d) < 0.05) return { tone: '', text: `Same as the ${was} posted on claim` }
-    return { tone: d > 0 ? 'up' : 'down', text: `${d > 0 ? '+' : '-'}${fmt(Math.abs(d), s)}${us} since the ${was} posted on claim` }
-  }
+  if (k === 'p50' && posted?.p50_hours > 0) return claimNote(Q.p50, posted.p50_hours, s)
+  const runs = k === 'p50' || k === 'p90'
+    ? (hist || []).filter(c => c && Number.isFinite(c.actual_days) && c.actual_days > 0
+      && Number.isFinite(c[k + '_days']) && c[k + '_days'] > 0)
+    : []
   if (k === 'p90' && runs.length >= 3) {
     const within = runs.filter(c => c.actual_days <= c.p90_days).length
     return { tone: within / runs.length >= 0.8 ? '' : 'up', text: `${within} of ${runs.length} recorded runs finished within their P90` }
   }
   if (k === 'p50' && runs.length >= 3) {
     const ratios = runs.map(c => c.actual_days / c.p50_days).sort((a, b) => a - b)
-    const median = ratios[Math.floor(ratios.length / 2)]
+    const median = (ratios[Math.floor((ratios.length - 1) / 2)] + ratios[Math.floor(ratios.length / 2)]) / 2
     return { tone: Math.abs(median - 1) < 0.1 ? '' : median > 1 ? 'up' : 'down', text: `Recorded runs took a median ${median.toFixed(1)}× their P50` }
   }
-  if (k === 'p90' && posted && posted.p90_hours > 0) {
-    const d = Q.p90 - posted.p90_hours / DAY_HOURS
-    if (Math.abs(d) < 0.05) return { tone: '', text: `Same as the ${fmt(posted.p90_hours / DAY_HOURS, s)}${us} posted on claim` }
-    return { tone: d > 0 ? 'up' : 'down', text: `${d > 0 ? '+' : '-'}${fmt(Math.abs(d), s)}${us} since the ${fmt(posted.p90_hours / DAY_HOURS, s)}${us} posted on claim` }
-  }
+  if (k === 'p90' && posted?.p90_hours > 0) return claimNote(Q.p90, posted.p90_hours, s)
   return { tone: '', text: { p10: '1 run in 10 finishes sooner', p50: '1 run in 2 finishes sooner', p80: '4 runs in 5 finish by here',
     p90: '9 runs in 10 finish by here', p95: '19 runs in 20 finish by here' }[k] }
 }
@@ -406,7 +408,7 @@ function Chart({ f, s, title }) {
     }
     d.counts.forEach((c, i) => {
       const a = d.edges[i], b = d.edges[i + 1], strong = inRange(a, b)
-      const fill = s.shape === 'outline' ? 'transparent' : s.shape === 'solid' ? mix(strong ? 100 : 55) : mix(strong ? 62 : 28)
+      const fill = s.shape === 'outline' ? 'transparent' : s.shape === 'solid' ? mix(strong ? 100 : 55) : mix(strong ? 68 : 38)
       body.push(h('rect', {
         key: 'b' + i, x: x(a) + 1, y: y(c), width: Math.max(1, x(b) - x(a) - 2), height: T + ih - y(c), rx: 2.5, fill,
         stroke: s.shape === 'outline' ? mix(strong ? 100 : 55) : 'none', strokeWidth: 1.5, style: { cursor: 'crosshair' },
@@ -590,8 +592,7 @@ function ErrorPanel({ title, cause, fix, onRetry }) {
 // What the fix is, given why a board could not be read.
 function fixFor(error) {
   const text = String(error || '')
-  if (/does not exist/.test(text)) return ['Create it with the command in that message, or remove the slug from the plugin\'s ', h('code', null, 'boards'), ' setting.']
-  if (/not available/.test(text)) return 'This Hermes has no Kanban tools for plugins to call. Update Hermes and enable Kanban, then retry.'
+  if (/not available/.test(text)) return 'Update Hermes and enable Kanban, then retry.'
   if (/locked|busy/.test(text)) return 'Another process is writing to the board. Retry in a moment.'
   return ['Check that Hermes can open the board itself (', h('code', null, 'hermes kanban list'), '), then retry.']
 }
@@ -657,7 +658,10 @@ function Page({ ctx, pane }) {
     setRefresh(v => v + 1)
     setTasks(t => ({ ...t, loading: true }))
     ctx.rest('/tasks')
-      .then(r => { if (n === requests.current) setTasks({ loading: false, tasks: Array.isArray(r && r.tasks) ? r.tasks : [], errors: (r && r.errors) || [], degraded: !!(r && r.degraded), iterations: (r && r.iterations) || 0 }) })
+      .then(r => {
+        if (n === requests.current) setTasks({ loading: false, tasks: Array.isArray(r?.tasks) ? r.tasks : [], errors: r?.errors || [],
+          degraded: !!r?.degraded, truncated: !!r?.truncated, totalCount: r?.total_count, iterations: r?.iterations || 0 })
+      })
       .catch(e => { if (n === requests.current) setTasks({ loading: false, tasks: [], errors: [], fault: String((e && e.message) || e) }) })
     ctx.rest('/history')
       .then(r => { if (n === requests.current) setHist(Array.isArray(r && r.items) ? r.items : []) })
@@ -714,7 +718,8 @@ function Page({ ctx, pane }) {
   } else if (itemId && !tasks.loading && matches.length !== 1) {
     one = true
     main = h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { size: 40 }), h('span', { className: 'ep-word' }, 'Epoch'),
-      h('b', null, matches.length ? 'Card id matches multiple boards; choose a card.' : 'Requested card is not open or was not found.'),
+      h('b', null, matches.length ? 'Card id matches multiple boards; choose a card.'
+        : tasks.truncated ? 'Requested card is outside the results shown.' : 'Requested card is not open or was not found.'),
       h('span', null, itemId))
   } else if (!tasks.loading && !list.length) {
     one = true
@@ -735,8 +740,11 @@ function Page({ ctx, pane }) {
   } else if (!f.ok) {
     one = true
     const hinted = f.hint || current.hint
-    main = h(ErrorPanel, { title: hinted ? 'Epoch could not run the forecast.' : 'This card has no estimate hint yet.',
-      cause: f.error || f.hint_error || 'Unknown error', fix: hinted ? EPOCH_FIX : null, onRetry: () => setRefresh(v => v + 1) })
+    const retry = () => setRefresh(v => v + 1)
+    main = f.errors?.length
+      ? h(ErrorPanel, { title: 'Could not read the Kanban card.', cause: f.errors.join(' · '), fix: fixFor(f.errors[0]), onRetry: retry })
+      : h(ErrorPanel, { title: hinted ? 'Epoch could not run the forecast.' : 'This card has no estimate hint yet.',
+        cause: f.error || f.hint_error || 'Unknown error', fix: hinted ? EPOCH_FIX : null, onRetry: retry })
   } else {
     const Q = f.percentiles_days || {}
     const hint = f.hint || {}
@@ -768,7 +776,9 @@ function Page({ ctx, pane }) {
         current ? h('span', { className: 'ep-chip' }, current.board) : null,
         current ? h('span', { className: 'ep-chip' }, current.status) : null,
         h('button', { type: 'button', className: 'ep-btn', onClick: loadTasks }, tasks.loading ? 'Loading…' : 'Refresh'),
-        list.length ? h('span', { className: 'ep-count' }, `${withHint} of ${list.length} open cards have a hint`) : null)),
+        tasks.truncated
+          ? h('span', { className: 'ep-count', role: 'status' }, `Showing ${list.length} of ${tasks.totalCount} open cards · ${withHint} shown have a hint`)
+          : list.length ? h('span', { className: 'ep-count' }, `${withHint} of ${list.length} open cards have a hint`) : null)),
     h('main', { className: 'ep-main' + (tasks.loading && list.length ? ' is-busy' : ''), 'aria-busy': tasks.loading || undefined },
       errors.length && !tasks.degraded && !tasks.fault ? errors.map((e, i) =>
         h(ErrorPanel, { key: 'e' + i, title: 'A board could not be read.', cause: e, fix: fixFor(e), onRetry: loadTasks })) : null,

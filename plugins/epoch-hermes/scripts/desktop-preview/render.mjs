@@ -45,12 +45,20 @@ const CHECKS = {
 }
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.js': 'text/javascript; charset=utf-8' }
+const PREVIEW = '/scripts/desktop-preview'
+const ASSETS = new Set([
+  `${PREVIEW}/index.html`, `${PREVIEW}/main.mjs`, `${PREVIEW}/sample.mjs`, `${PREVIEW}/sdk.mjs`, '/desktop/plugin.js',
+])
 function serve() {
   const server = createServer(async (req, res) => {
+    const path = req.url?.split('?', 1)[0]
+    if (req.method !== 'GET' || !ASSETS.has(path)) {
+      res.writeHead(404).end()
+      return
+    }
     try {
-      const path = decodeURIComponent(new URL(req.url, 'http://x').pathname)
       const body = await readFile(join(PLUGIN, path))
-      res.writeHead(200, { 'content-type': MIME[extname(path)] || 'application/octet-stream' }).end(body)
+      res.writeHead(200, { 'content-type': MIME[extname(path)] }).end(body)
     } catch {
       res.writeHead(404).end()
     }
@@ -90,7 +98,7 @@ const main = async () => {
     : SHOTS.filter(([t]) => t === theme)
   if (shots) await mkdir(out, { recursive: true })
   const server = await serve()
-  const base = `http://127.0.0.1:${server.address().port}/scripts/desktop-preview/index.html`
+  const base = `http://127.0.0.1:${server.address().port}${PREVIEW}/index.html`
   const profile = await mkdtemp(join(tmpdir(), 'epoch-desktop-preview-'))
   let failed = 0
   try {

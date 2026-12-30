@@ -44,7 +44,7 @@ export function answer(state, path, resolve, reject) {
     if (state === 'empty') return resolve({ tasks: [], errors: [], iterations: 5000 })
     if (state === 'nohint') return resolve({ tasks: TASKS.slice(2), errors: [], iterations: 5000 })
     if (state === 'error') return resolve({ tasks: TASKS, iterations: 5000, errors: [
-      "ghost: kanban board 'ghost' does not exist; create it with `hermes kanban boards create ghost`"] })
+      'ops: database is locked'] })
     return resolve({ tasks: TASKS, errors: [], iterations: 5000 })
   }
   if (path.startsWith('/forecast')) return resolve(FORECAST)

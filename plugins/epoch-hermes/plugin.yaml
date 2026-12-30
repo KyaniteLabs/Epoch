@@ -2,7 +2,7 @@ name: epoch
 version: "0.9.0"
 manifest_version: 2
 requires_hermes: ">=0.21.6"
-description: "Epoch for Hermes Kanban: when a worker claims a task, posts a calibrated P50/P90 (plus P80/P95) Monte Carlo estimate as a task comment; when it completes, records that run's wall-clock hours back to Epoch's local ledger so estimates calibrate over time. Also adds the /epoch command, an epoch_estimate tool, and a Hermes Desktop page that charts a card's Monte Carlo spread and never writes the ledger. The epoch_show tool opens that page on a card, and the on_kanban_dispatch_tick hook uses idle dispatcher ticks to record actuals for runs whose completion was missed. Disclosure: shells out to `npx -y @kyanitelabs/epoch@0.9.0` (downloads from npm on first run; needs Node >=22), passing only the task's title and three-point hint to the local CLI; the child env is scrubbed (a fixed allow-list of path, locale, proxy and npm variables reaches it, never API keys; NODE_OPTIONS is always dropped; the list is in the README); ledger and run bindings live under <HERMES_HOME>/plugin-data/epoch/ (shared by all profiles; override with epoch_data_dir); Epoch telemetry is forced off for plugin runs (EPOCH_TELEMETRY=0); no network besides the npm download, no API key; hook work runs on a short-lived background thread; /epoch refuses serve, self-improve and telemetry/data mutations, and gates ledger writes and ledger reads on gateway platforms behind opt-in settings."
+description: "Epoch for Hermes Kanban: when a worker claims a task, posts a calibrated P50/P90 (plus P80/P95) Monte Carlo estimate as a task comment; when it completes, records that run's wall-clock hours back to Epoch's local ledger so estimates calibrate over time. Also adds the /epoch command, an epoch_estimate tool, and a Hermes Desktop page that charts a card's Monte Carlo spread. The page reads all active Kanban boards in SQLite read-only mode through Hermes' internal kanban_db_boards, kanban_db and kanban_db_connect modules, and forecasts use a temporary ledger. Hooks use the public ctx.dispatch_tool API for kanban_show and kanban_comment. The epoch_show tool opens that page on a card, and the on_kanban_dispatch_tick hook uses idle dispatcher ticks to record actuals for runs whose completion was missed. Disclosure: shells out to `npx -y @kyanitelabs/epoch@0.9.0` (downloads from npm on first run; needs Node >=22), passing only the task's title and three-point hint to the local CLI; the child env is scrubbed (a fixed allow-list of path, locale, proxy and npm variables reaches it, never API keys; NODE_OPTIONS is always dropped; the list is in the README); ledger and run bindings live under <HERMES_HOME>/plugin-data/epoch/ (shared by all profiles; override with epoch_data_dir); Epoch telemetry is forced off for plugin runs (EPOCH_TELEMETRY=0); no network besides the npm download, no API key; hook work runs on a short-lived background thread; /epoch refuses serve, self-improve and telemetry/data mutations, and gates ledger writes and ledger reads on gateway platforms behind opt-in settings."
 author: "Kyanite Labs"
 license: Apache-2.0
 homepage: https://github.com/KyaniteLabs/Epoch/tree/main/plugins/epoch-hermes
@@ -40,10 +40,6 @@ config_schema:
     type: str
     default: ""
     description: "Optional EPOCH_DATA_DIR for the Epoch ledger + run bindings. Default: <HERMES_HOME root>/plugin-data/epoch (shared by every profile). Set e.g. ~/.epoch to reuse a standalone Epoch ledger."
-  boards:
-    type: str
-    default: ""
-    description: "Comma-separated slugs of extra Kanban boards for the Desktop page. The default board and every board Epoch has estimated on are always listed."
   shutdown_wait_seconds:
     type: int
     default: 20

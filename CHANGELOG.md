@@ -50,7 +50,7 @@ The Hermes plugin's calibration release: a redesigned Desktop page that reads Ka
 
 ### fix: epoch-hermes 0.9.0 carries the `share-data` refusal it was documented to have
 
-- The 0.8.0 tag does not refuse `/epoch share-data` or `--output` / `-o`; the code that does landed after it. Plugin version is 0.9.0 (there is no 0.8.1 release), and the README says 0.7.0 and 0.8.0 lack the refusal. The `@kyanitelabs/epoch` npm runtime pin stays 0.8.0 (no CLI change).
+- The 0.8.0 tag does not refuse `/epoch share-data` or `--output` / `-o`; the code that does landed after it. Plugin version is 0.9.0 (there is no 0.8.1 release), and the README says 0.7.0 and 0.8.0 lack the refusal. The plugin pins the `@kyanitelabs/epoch` npm runtime to 0.9.0.
 - `/epoch` on gateway platforms now allows only pure calculators. Commands that read the ledger (task text from every profile) need the new `allow_ledger_read_on_gateway` setting (default false). Local use is unchanged.
 - A timed-out Epoch call kills the whole process group, not only `npx`, so no node child is left running.
 - `NODE_OPTIONS` is no longer passed to the Epoch child. The manifest and README list exactly which variables reach it.

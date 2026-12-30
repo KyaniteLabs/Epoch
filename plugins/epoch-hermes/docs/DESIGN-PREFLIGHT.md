@@ -1,6 +1,6 @@
 # Design preflight: the Epoch Desktop page
 
-This receipt covers the signature visual of the Hermes Desktop page (`desktop/plugin.js`): the spread ribbon beside the forecast headline, and the type around it. The page's icon is unchanged: the line-drawn hourglass that echoes the brass mark Simon picked on 2026-11-10 (`branding/epoch-512.png`, #112).
+This receipt covers the signature visual of the Hermes Desktop page (`desktop/plugin.js`): the spread ribbon beside the forecast headline, and the type around it.
 
 ## 1. Purpose
 

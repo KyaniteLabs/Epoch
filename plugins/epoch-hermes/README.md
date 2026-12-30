@@ -16,13 +16,13 @@ P50/P90 estimates on your Hermes Kanban board, calibrated against the actuals yo
 > access, and no API key. The task title (first 80 chars) and its `epoch:` hint go only to the
 > local CLI. Hook work runs on a short-lived background thread.
 
-> **Host dependency.** The Desktop dashboard backend (`dashboard/plugin_api.py`) reads Kanban through Hermes'
-> public plugin surface only: `ctx.dispatch_tool` with `kanban_list` and `kanban_show`, the same calls the
-> hooks make. Hermes has no public way to list boards, so the page shows the default board, every board
-> Epoch has estimated on, and any board named in the `boards` setting. Each card's body is read with
-> `kanban_show` only when its title carries no hint. If the Kanban tools are missing, `/tasks` answers with
-> an empty list and the page says that Kanban is not available; `/forecast` answers 503, and the hooks,
-> the `/epoch` command and the tool keep working.
+> **Host dependency (Catalog Rule 9).** The Desktop backend uses Hermes' internal
+> `kanban_db_boards`, `kanban_db` and `kanban_db_connect` modules to discover active
+> boards and read card titles and bodies through SQLite in read-only mode. Reads work
+> before tool discovery and leave card status and events untouched. The picker shows
+> up to 200 open cards, displays the total when more are available, and reports read
+> failures with Retry. The hooks use the public `ctx.dispatch_tool` API for
+> `kanban_show` and `kanban_comment`.
 
 | Surface | What it does |
 |---|---|
@@ -49,7 +49,6 @@ Node >= 22 and `npx` on PATH. No API key or secret. The first claim may take a f
 |---|---|---|
 | `epoch_command` | `npx -y @kyanitelabs/epoch@0.9.0` | Set to `epoch` if installed globally. |
 | `epoch_data_dir` | unset → `<HERMES_HOME>/plugin-data/epoch` | Epoch ledger + run bindings (passed as `EPOCH_DATA_DIR`). The default resolves to the root Hermes home even under `profiles/<name>`, so dispatcher and worker share it. Set `~/.epoch` to reuse a standalone Epoch ledger. An `EPOCH_DATA_DIR` env var is honored when this is unset. |
-| `boards` | unset | Comma-separated slugs of extra Kanban boards for the Desktop page. The default board and every board Epoch has estimated on are always listed. |
 | `comment_on_claim` | `true` | Post the estimate comment. |
 | `record_actuals` | `true` | Record wall-clock actuals on completion. |
 | `iterations` | `5000` | Monte Carlo iterations. |

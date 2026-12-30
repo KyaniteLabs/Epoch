@@ -6,9 +6,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sqlite3
 import sys
 import textwrap
+import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -45,24 +48,14 @@ FAKE = textwrap.dedent('''
 ''')
 
 
-class ToolCtx:
-    """What ``ctx.dispatch_tool`` is in Hermes: the real tool registry, with no worker identity."""
-
-    def __init__(self):
-        from tools.registry import discover_builtin_tools, registry
-        discover_builtin_tools()
-        self.registry, self.calls = registry, []
-
-    def dispatch_tool(self, tool, args, **_):
-        self.calls.append((tool, dict(args)))
-        return self.registry.dispatch(tool, args)
-
-
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
     monkeypatch.delenv("EPOCH_DATA_DIR", raising=False)
     fake = tmp_path / "fake.py"
     fake.write_text(FAKE)
@@ -76,20 +69,23 @@ def env(tmp_path, monkeypatch):
     sys.modules[name] = api
     spec.loader.exec_module(api)
     api._cache.clear()
+    # Isolate the entry point from registered copies loaded by other tests in this process.
+    # The router still loads the real source and resolves settings through its cold-start path.
+    api.PLUGIN_DIR = tmp_path / "epoch"
+    api.PLUGIN_DIR.mkdir()
+    (api.PLUGIN_DIR / "__init__.py").write_bytes((PLUGIN_DIR / "__init__.py").read_bytes())
     plugin = api._plugin()
-    # The backend reaches Kanban only through ctx.dispatch_tool. Hand the plugin the registry-backed
-    # stand-in and pin _plugin so no other test's loaded copy is picked up from sys.modules.
-    tools = ToolCtx()
-    plugin._ctx = tools
-    monkeypatch.setattr(api, "_plugin", lambda: plugin)
-
-    settings = {"epoch_command": f"env LOG={log} {sys.executable} {fake}", "epoch_data_dir": str(ledger)}
+    assert plugin._ctx is None
+    config = home / "config.yaml"
 
     def set_mode(mode=""):
-        settings["epoch_command"] = f"env LOG={log} MODE={mode} {sys.executable} {fake}"
+        config.write_text(json.dumps({"plugins": {"entries": {"epoch": {"settings": {
+            "epoch_command": f"env LOG={log} MODE={mode} {sys.executable} {fake}",
+            "epoch_data_dir": str(ledger),
+        }}}}}))
         api._cache.clear()
 
-    monkeypatch.setattr(api, "_settings", lambda mod: {**mod.DEFAULTS, **settings})
+    set_mode()
     app = FastAPI()
     app.include_router(api.router, prefix="/api/plugins/epoch")
 
@@ -106,12 +102,11 @@ def env(tmp_path, monkeypatch):
     def calls():
         return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
 
-    yield type("E", (), dict(client=TestClient(app), card=staticmethod(card), calls=staticmethod(calls),
-                             ledger=ledger, api=api, plugin=plugin, set_mode=staticmethod(set_mode),
-                             tools=tools, settings=settings))
-    # The private copy stays in sys.modules under a fixed name; leave it unregistered for later tests.
-    plugin._ctx = None
+    with TestClient(app) as client:
+        yield type("E", (), dict(client=client, card=staticmethod(card), calls=staticmethod(calls),
+                                 ledger=ledger, api=api, plugin=plugin, set_mode=staticmethod(set_mode)))
     sys.modules.pop(name, None)
+    sys.modules.pop(api._PRIVATE, None)
 
 
 def tid(t):
@@ -132,60 +127,107 @@ def test_tasks_lists_open_cards_with_hints(env):
     assert r["errors"] == []
 
 
-def test_board_reads_go_through_the_public_tools_only(env):
-    """One kanban_list per open status, and kanban_show only for a card whose title has no hint attempt."""
-    env.card("Title epoch: 1/2/3h")
-    plain = tid(env.card("Plain", "epoch: 2/4/6h"))
-    env.card("Malformed epoch: 9/2/1", "epoch: 1/2/3h")  # the title's error wins; its body is never read
-    env.tools.calls.clear()
-    env.client.get("/api/plugins/epoch/tasks")
-    listed = [args for tool, args in env.tools.calls if tool == "kanban_list"]
-    assert [a["status"] for a in listed] == list(env.api.OPEN_STATUSES)
-    assert all(a["board"] == "default" and a["limit"] == env.api.LIST_LIMIT for a in listed)
-    assert [args["task_id"] for tool, args in env.tools.calls if tool == "kanban_show"] == [plain]
+def test_cold_start_reads_all_active_boards_without_advancing_overdue_tasks(env, monkeypatch):
+    from hermes_cli import kanban_db as db, kanban_db_boards as boards, kanban_db_connect as connect
+
+    home_card = tid(env.card("Default epoch: 1/2/3h"))
+    boards.create_board("North_Ops")
+    overdue = tid(env.card("Scheduled card", "epoch: 2/4/6h", board="north_ops"))
+    boards.create_board("retired")
+    retired = tid(env.card("Archived-board card", board="retired"))
+    boards.remove_board("retired")
+    with closing(connect.connect(board="north_ops")) as conn:
+        conn.execute("UPDATE tasks SET status = 'scheduled', scheduled_until = ? WHERE id = ?",
+                     (int(time.time()) - 60, overdue))
+
+    path = db.kanban_db_path(board="north_ops")
+
+    def snapshot():
+        with closing(sqlite3.connect(path)) as conn:
+            status = conn.execute("SELECT status FROM tasks WHERE id = ?", (overdue,)).fetchone()[0]
+            events = conn.execute("SELECT COUNT(*) FROM task_events").fetchone()[0]
+            return status, events
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Desktop reads must not initialize Kanban or advance its scheduler")
+
+    monkeypatch.setattr(connect, "connect", unexpected)
+    monkeypatch.setattr(db, "recompute_ready", unexpected)
+    before = snapshot()
+    response = env.client.get("/api/plugins/epoch/tasks")
+    assert response.status_code == 200
+    data = response.json()
+    assert not data["errors"] and not data["truncated"]
+    assert data["total_count"] == 2
+    assert {t["id"]: t["board"] for t in data["tasks"]} == {home_card: "default", overdue: "north_ops"}
+    scheduled = next(t for t in data["tasks"] if t["id"] == overdue)
+    assert scheduled["status"] == "scheduled"
+    assert scheduled["hint"] == {"optimistic": 2, "most_likely": 4, "pessimistic": 6}
+
+    response = env.client.get("/api/plugins/epoch/forecast", params={"board": " North_Ops ", "task_id": overdue})
+    assert response.status_code == 200
+    forecast = response.json()
+    assert forecast["ok"] and forecast["board"] == "north_ops" and forecast["status"] == "scheduled"
+    assert forecast["percentiles_days"]["p50"] == 0.5
+    assert snapshot() == before
+    assert env.plugin._ctx is None
+    assert env.client.get("/api/plugins/epoch/forecast",
+                          params={"board": "retired", "task_id": retired}).status_code == 404
 
 
-def test_a_board_joins_the_picker_once_epoch_has_estimated_on_it(env):
-    """Hermes has no public board listing, so a board appears once Epoch has posted an estimate on it."""
-    from hermes_cli import kanban_db_boards
-    kanban_db_boards.create_board("ops")
-    ops = tid(env.card("Ops epoch: 1/2/3h", board="ops"))
-    home = tid(env.card("Home epoch: 1/2/3h"))
-    tasks = env.client.get("/api/plugins/epoch/tasks").json()["tasks"]
-    assert [t["id"] for t in tasks] == [home]  # an unestimated board is not listed
+def test_fresh_home_is_empty_without_creating_default_board(env):
+    from hermes_cli import kanban_db as db
 
-    (env.ledger / env.plugin.BINDINGS_FILE).write_text(json.dumps({
-        "ops:t_gone:1": {"estimate_comment_body": "P50 1.0h"}, "default:t_gone:1": {"estimate_comment_body": "x"},
-        "junk": {"estimate_comment_body": "P50 1.0h"}}))
-    tasks = env.client.get("/api/plugins/epoch/tasks").json()["tasks"]
-    assert {t["id"]: t["board"] for t in tasks} == {ops: "ops", home: "default"}
-    listed = {args["board"] for tool, args in env.tools.calls if tool == "kanban_list"}
-    assert listed == {"default", "ops"}
+    path = db.kanban_db_path(board="default")
+    response = env.client.get("/api/plugins/epoch/tasks")
+    assert response.status_code == 200
+    assert response.json() == {"tasks": [], "errors": [], "truncated": False, "total_count": 0,
+                               "iterations": env.plugin.DEFAULTS["iterations"]}
+    assert not path.exists()
 
 
-def test_boards_setting_adds_a_board_and_names_one_that_is_missing(env):
-    from hermes_cli import kanban_db_boards
-    kanban_db_boards.create_board("ops")
-    env.card("Ops epoch: 1/2/3h", board="ops")
-    assert all(t["board"] == "default" for t in env.client.get("/api/plugins/epoch/tasks").json()["tasks"])
-    env.settings["boards"] = "ops, ghost"
-    r = env.client.get("/api/plugins/epoch/tasks").json()
-    assert [t["board"] for t in r["tasks"]] == ["ops"]
-    assert len(r["errors"]) == 1 and r["errors"][0].startswith("ghost: ")
-    assert "hermes kanban boards create ghost" in r["errors"][0]  # the fix travels with the cause
-    assert r.get("degraded") is None  # one bad board never hides the rest
+def test_tasks_report_exact_global_truncation_and_keep_hinted_cards(env):
+    from hermes_cli import kanban_db_boards as boards
+
+    boards.create_board("ops")
+    for i in range(202):
+        env.card(f"Unestimated card {i}")
+    keep = tid(env.card("Highest priority epoch: 1/2/3h", board="ops"))
+    data = env.client.get("/api/plugins/epoch/tasks").json()
+    assert data["truncated"] is True
+    assert data["total_count"] == 203
+    assert len(data["tasks"]) == 200
+    assert data["tasks"][0]["id"] == keep
+    assert data["errors"] == []
 
 
-def test_tasks_degrades_when_the_host_has_no_kanban_tools(env):
-    env.card("Ship epoch: 8/16/40h")
-    monkey = env.plugin._ctx
-    env.plugin._ctx = None
-    try:
-        r = env.client.get("/api/plugins/epoch/tasks").json()
-    finally:
-        env.plugin._ctx = monkey
-    assert r == {"tasks": [], "errors": ["Kanban is not available in this Hermes"], "degraded": True,
-                 "iterations": env.plugin.DEFAULTS["iterations"]}
+def test_corrupt_board_is_reported_without_hiding_other_boards(env):
+    from hermes_cli import kanban_db as db, kanban_db_boards as boards
+
+    healthy = tid(env.card("Healthy epoch: 1/2/3h"))
+    boards.create_board("ops")
+    db.kanban_db_path(board="ops").write_text("not a SQLite database")
+    data = env.client.get("/api/plugins/epoch/tasks").json()
+    assert [t["id"] for t in data["tasks"]] == [healthy]
+    assert data["errors"] == ["ops: file is not a database"]
+
+
+def test_task_read_errors_surface_instead_of_missing_hints(env, monkeypatch):
+    from hermes_cli import kanban_db as db
+
+    card = tid(env.card("Hint in body", "epoch: 2/4/6h"))
+
+    def busy(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "list_tasks", busy)
+    data = env.client.get("/api/plugins/epoch/tasks").json()
+    assert data["tasks"] == [] and data["errors"] == ["default: database is locked"]
+
+    monkeypatch.setattr(db, "get_task", busy)
+    data = env.client.get("/api/plugins/epoch/forecast", params={"task_id": card}).json()
+    assert data["ok"] is False and data["errors"] == [f"default / {card}: database is locked"]
+    assert env.calls() == []
 
 
 def test_tasks_are_not_hidden_behind_done_cards(env):
@@ -263,7 +305,10 @@ def test_forecast_carries_the_estimate_posted_on_claim(env):
     bindings = env.ledger / env.plugin.BINDINGS_FILE
     url = "/api/plugins/epoch/forecast"
     assert env.client.get(url, params={"task_id": a}).json()["posted"] is None  # never estimated
-    bindings.write_text(json.dumps({"default:%s:1" % a: {"estimate_comment_body": "P50 4.0h · P90 6.5h"}}))
+    bindings.write_text(json.dumps({
+        f"default:{a}:1": {"estimate_comment_body": "P50 4.0h · P90 6.5h"},
+        f"-:{a}:2": {"estimate_comment_body": "P50 9.0h · P90 9.5h"},
+    }))
     assert env.client.get(url, params={"task_id": a}).json()["posted"] == {
         "board": "default", "p50_hours": 4.0, "p90_hours": 6.5}
     bindings.write_text(json.dumps({"ops:%s:2" % a: {"estimate_comment_body": "P50 9.0h · P90 9.5h"}}))
@@ -272,7 +317,7 @@ def test_forecast_carries_the_estimate_posted_on_claim(env):
 
 @pytest.mark.parametrize("params,code", [
     ({"task_id": ""}, 400), ({"task_id": "../../etc/passwd"}, 400), ({"task_id": "t_1", "board": "a/b"}, 400),
-    ({"task_id": "x" * 200}, 400), ({"task_id": "t_doesnotexist"}, 404),
+    ({"task_id": "t_1", "board": "-"}, 400), ({"task_id": "x" * 200}, 400), ({"task_id": "t_doesnotexist"}, 404),
 ])
 def test_forecast_rejects_bad_refs(env, params, code):
     assert env.client.get("/api/plugins/epoch/forecast", params=params).status_code == code

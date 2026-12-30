@@ -354,24 +354,68 @@ test('the spread ribbon cuts the simulated runs at P10, P50, P90 and P95', async
   h.unmount(); h.dispose()
 })
 
+function tileNotes(h, posted, hist, overrides = {}) {
+  const n = h.nodes().find(x => x.type?.name === 'Tiles')
+  return h.walk(n.type({ ...n.props, posted, hist, ...overrides })).filter(x => x.type === 'em')
+    .map(x => [x.props.className, x.props.children])
+}
+
 test('tiles compare the spread with the estimate posted on claim, then with recorded runs', async () => {
   const h = await harness({ badges: false })
   await loaded(h)
-  const tiles = (posted, hist) => {
-    const n = h.nodes().find(x => x.type?.name === 'Tiles')
-    return h.walk(n.type({ ...n.props, posted, hist })).filter(x => x.type === 'em').map(x => [x.props.className, x.props.children])
-  }
   // Posted on claim: P50 12h, P90 27.2h. The live P50 is 0.6d later; the live P90 is unchanged.
   const posted = { board: 'default', p50_hours: 12, p90_hours: 27.2 }
-  assert.deepEqual(tiles(posted, []).slice(0, 4), [[undefined, '1 run in 10 finishes sooner'], ['up', '+0.6d since the 1.5d posted on claim'],
+  assert.deepEqual(tileNotes(h, posted, []).slice(0, 4), [[undefined, '1 run in 10 finishes sooner'], ['up', '+0.6d since the 1.5d posted on claim'],
     [undefined, '4 runs in 5 finish by here'], [undefined, 'Same as the 3.4d posted on claim']])
   // Recorded runs answer for P90 first: 2 of 3 finished within their own P90.
   const runs = [{ p50_days: 1, p90_days: 2, actual_days: 1.5 }, { p50_days: 2, p90_days: 4, actual_days: 5 },
     { p50_days: 3, p90_days: 6, actual_days: 4 }]
-  assert.ok(tiles(posted, runs)[3][1].startsWith('2 of 3 recorded runs finished within their P90'))
-  assert.equal(tiles(posted, runs)[3][0], 'up')
+  assert.ok(tileNotes(h, posted, runs)[3][1].startsWith('2 of 3 recorded runs finished within their P90'))
+  assert.equal(tileNotes(h, posted, runs)[3][0], 'up')
   // No posted estimate: the reference class speaks for P50 (actual/P50 ratios 1.33, 1.5 and 2.5).
-  assert.equal(tiles(null, runs)[1][1], 'Recorded runs took a median 1.5× their P50')
+  assert.equal(tileNotes(h, null, runs)[1][1], 'Recorded runs took a median 1.5× their P50')
+  h.unmount(); h.dispose()
+})
+
+test('P50 history averages the two middle ratios for an even sample', async () => {
+  const h = await harness({ badges: false })
+  await loaded(h)
+  const runs = [0.5, 0.5, 1.5, 1.5].map(actual_days => ({ p50_days: 1, actual_days }))
+  assert.equal(tileNotes(h, null, runs)[1][1], 'Recorded runs took a median 1.0× their P50')
+  h.unmount(); h.dispose()
+})
+
+test('P90 history uses only runs with a finite positive P90 estimate', async () => {
+  const h = await harness({ badges: false })
+  await loaded(h)
+  const missing = [undefined, null, NaN, Infinity].map(p90_days => ({ p50_days: 1, p90_days, actual_days: 2 }))
+  assert.equal(tileNotes(h, null, missing)[3][1], '9 runs in 10 finish by here')
+  const valid = [1, 2, 3].map(p90_days => ({ p90_days, actual_days: 2 }))
+  assert.equal(tileNotes(h, null, [...missing, ...valid])[3][1], '2 of 3 recorded runs finished within their P90')
+  h.unmount(); h.dispose()
+})
+
+test('posted comparisons agree with the displayed hours or days', async () => {
+  const h = await harness({ badges: false })
+  await loaded(h)
+  const n = h.nodes().find(x => x.type?.name === 'Tiles')
+  const Q = { ...n.props.Q, p50: 8.3 / 8, p90: 16.3 / 8 }
+  const posted = { p50_hours: 8, p90_hours: 16 }
+  const hours = tileNotes(h, posted, [], { Q, s: { ...n.props.s, unit: 'hours' } })
+  assert.equal(hours[1][1], '+0.3h since the 8.0h posted on claim')
+  assert.equal(hours[3][1], '+0.3h since the 16.0h posted on claim')
+  assert.equal(tileNotes(h, posted, [], { Q })[1][1], 'Same as the 1.0d posted on claim')
+  h.unmount(); h.dispose()
+})
+
+test('a capped picker announces the returned and total card counts', async () => {
+  const h = await harness({ badges: false })
+  h.render()
+  h.requests.find(r => r.path === '/tasks').resolve({ tasks: [CARD], truncated: true, total_count: 203 })
+  await tick(); h.render()
+  const status = h.nodes().find(n => n.props?.className === 'ep-count')
+  assert.equal(status.props.role, 'status')
+  assert.equal(status.props.children, 'Showing 1 of 203 open cards · 1 shown have a hint')
   h.unmount(); h.dispose()
 })
 
@@ -413,13 +457,12 @@ test('the empty page makes the hint syntax the next action', async () => {
 test('a board that cannot be read shows its cause, the fix and a retry', async () => {
   const h = await harness({ badges: false })
   h.render()
-  const why = "ghost: kanban board 'ghost' does not exist; create it with `hermes kanban boards create ghost`"
+  const why = 'ops: database is locked'
   h.requests.find(r => r.path === '/tasks').resolve({ tasks: [CARD], errors: [why] })
   await tick(); h.render()
   const panel = h.nodes().find(n => n.type?.name === 'ErrorPanel')
   assert.equal(panel.props.cause, why)
-  assert.equal(panel.props.fix[1].props.children, 'boards')
-  assert.match(panel.props.fix.at(-1), /setting\.$/)
+  assert.match(panel.props.fix, /Retry in a moment/)
   panel.props.onRetry(); h.render()
   assert.equal(h.requests.filter(r => r.path === '/tasks').length, 2)
   h.unmount(); h.dispose()
@@ -450,6 +493,19 @@ test('a failed forecast names the cause and retries the run', async () => {
   assert.equal(panel.props.title, 'Epoch could not run the forecast.')
   assert.equal(panel.props.cause, 'exited 2: kaboom')
   assert.match(panel.props.fix, /epoch_command/)
+  panel.props.onRetry(); h.render()
+  assert.equal(h.requests.filter(r => r.path.startsWith('/forecast')).length, 2)
+  h.unmount(); h.dispose()
+})
+
+test('a forecast read error gives Kanban retry guidance', async () => {
+  const h = await harness({ badges: false })
+  const cause = 'default / t_a: database is locked'
+  await loaded(h, { forecast: { ok: false, errors: [cause] } })
+  const panel = h.nodes().find(n => n.type?.name === 'ErrorPanel')
+  assert.equal(panel.props.title, 'Could not read the Kanban card.')
+  assert.equal(panel.props.cause, cause)
+  assert.match(panel.props.fix, /Retry in a moment/)
   panel.props.onRetry(); h.render()
   assert.equal(h.requests.filter(r => r.path.startsWith('/forecast')).length, 2)
   h.unmount(); h.dispose()
