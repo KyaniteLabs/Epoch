@@ -45,6 +45,19 @@ FAKE = textwrap.dedent('''
 ''')
 
 
+class ToolCtx:
+    """What ``ctx.dispatch_tool`` is in Hermes: the real tool registry, with no worker identity."""
+
+    def __init__(self):
+        from tools.registry import discover_builtin_tools, registry
+        discover_builtin_tools()
+        self.registry, self.calls = registry, []
+
+    def dispatch_tool(self, tool, args, **_):
+        self.calls.append((tool, dict(args)))
+        return self.registry.dispatch(tool, args)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     home = tmp_path / "home"
@@ -64,6 +77,11 @@ def env(tmp_path, monkeypatch):
     spec.loader.exec_module(api)
     api._cache.clear()
     plugin = api._plugin()
+    # The backend reaches Kanban only through ctx.dispatch_tool. Hand the plugin the registry-backed
+    # stand-in and pin _plugin so no other test's loaded copy is picked up from sys.modules.
+    tools = ToolCtx()
+    plugin._ctx = tools
+    monkeypatch.setattr(api, "_plugin", lambda: plugin)
 
     settings = {"epoch_command": f"env LOG={log} {sys.executable} {fake}", "epoch_data_dir": str(ledger)}
 
@@ -89,7 +107,10 @@ def env(tmp_path, monkeypatch):
         return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
 
     yield type("E", (), dict(client=TestClient(app), card=staticmethod(card), calls=staticmethod(calls),
-                             ledger=ledger, api=api, plugin=plugin, set_mode=staticmethod(set_mode)))
+                             ledger=ledger, api=api, plugin=plugin, set_mode=staticmethod(set_mode),
+                             tools=tools, settings=settings))
+    # The private copy stays in sys.modules under a fixed name; leave it unregistered for later tests.
+    plugin._ctx = None
     sys.modules.pop(name, None)
 
 
@@ -108,6 +129,63 @@ def test_tasks_lists_open_cards_with_hints(env):
     assert by[b]["hint"] is None and by[b]["hint_error"] is None
     assert by[c]["hint"] is None and by[c]["hint_error"]
     assert r["tasks"][0]["id"] == a  # cards with a hint lead
+    assert r["errors"] == []
+
+
+def test_board_reads_go_through_the_public_tools_only(env):
+    """One kanban_list per open status, and kanban_show only for a card whose title has no hint attempt."""
+    env.card("Title epoch: 1/2/3h")
+    plain = tid(env.card("Plain", "epoch: 2/4/6h"))
+    env.card("Malformed epoch: 9/2/1", "epoch: 1/2/3h")  # the title's error wins; its body is never read
+    env.tools.calls.clear()
+    env.client.get("/api/plugins/epoch/tasks")
+    listed = [args for tool, args in env.tools.calls if tool == "kanban_list"]
+    assert [a["status"] for a in listed] == list(env.api.OPEN_STATUSES)
+    assert all(a["board"] == "default" and a["limit"] == env.api.LIST_LIMIT for a in listed)
+    assert [args["task_id"] for tool, args in env.tools.calls if tool == "kanban_show"] == [plain]
+
+
+def test_a_board_joins_the_picker_once_epoch_has_estimated_on_it(env):
+    """Hermes has no public board listing, so a board appears once Epoch has posted an estimate on it."""
+    from hermes_cli import kanban_db_boards
+    kanban_db_boards.create_board("ops")
+    ops = tid(env.card("Ops epoch: 1/2/3h", board="ops"))
+    home = tid(env.card("Home epoch: 1/2/3h"))
+    tasks = env.client.get("/api/plugins/epoch/tasks").json()["tasks"]
+    assert [t["id"] for t in tasks] == [home]  # an unestimated board is not listed
+
+    (env.ledger / env.plugin.BINDINGS_FILE).write_text(json.dumps({
+        "ops:t_gone:1": {"estimate_comment_body": "P50 1.0h"}, "default:t_gone:1": {"estimate_comment_body": "x"},
+        "junk": {"estimate_comment_body": "P50 1.0h"}}))
+    tasks = env.client.get("/api/plugins/epoch/tasks").json()["tasks"]
+    assert {t["id"]: t["board"] for t in tasks} == {ops: "ops", home: "default"}
+    listed = {args["board"] for tool, args in env.tools.calls if tool == "kanban_list"}
+    assert listed == {"default", "ops"}
+
+
+def test_boards_setting_adds_a_board_and_names_one_that_is_missing(env):
+    from hermes_cli import kanban_db_boards
+    kanban_db_boards.create_board("ops")
+    env.card("Ops epoch: 1/2/3h", board="ops")
+    assert all(t["board"] == "default" for t in env.client.get("/api/plugins/epoch/tasks").json()["tasks"])
+    env.settings["boards"] = "ops, ghost"
+    r = env.client.get("/api/plugins/epoch/tasks").json()
+    assert [t["board"] for t in r["tasks"]] == ["ops"]
+    assert len(r["errors"]) == 1 and r["errors"][0].startswith("ghost: ")
+    assert "hermes kanban boards create ghost" in r["errors"][0]  # the fix travels with the cause
+    assert r.get("degraded") is None  # one bad board never hides the rest
+
+
+def test_tasks_degrades_when_the_host_has_no_kanban_tools(env):
+    env.card("Ship epoch: 8/16/40h")
+    monkey = env.plugin._ctx
+    env.plugin._ctx = None
+    try:
+        r = env.client.get("/api/plugins/epoch/tasks").json()
+    finally:
+        env.plugin._ctx = monkey
+    assert r == {"tasks": [], "errors": ["Kanban is not available in this Hermes"], "degraded": True,
+                 "iterations": env.plugin.DEFAULTS["iterations"]}
 
 
 def test_tasks_are_not_hidden_behind_done_cards(env):
@@ -177,6 +255,19 @@ def test_forecast_without_hint_says_how(env):
     r = env.client.get("/api/plugins/epoch/forecast", params={"task_id": a}).json()
     assert r["ok"] is False and "epoch:" in r["error"]
     assert env.calls() == []
+
+
+def test_forecast_carries_the_estimate_posted_on_claim(env):
+    """The page compares the live spread with the P50/P90 Epoch posted when the card was claimed."""
+    a = tid(env.card("Ship epoch: 8/16/40h"))
+    bindings = env.ledger / env.plugin.BINDINGS_FILE
+    url = "/api/plugins/epoch/forecast"
+    assert env.client.get(url, params={"task_id": a}).json()["posted"] is None  # never estimated
+    bindings.write_text(json.dumps({"default:%s:1" % a: {"estimate_comment_body": "P50 4.0h · P90 6.5h"}}))
+    assert env.client.get(url, params={"task_id": a}).json()["posted"] == {
+        "board": "default", "p50_hours": 4.0, "p90_hours": 6.5}
+    bindings.write_text(json.dumps({"ops:%s:2" % a: {"estimate_comment_body": "P50 9.0h · P90 9.5h"}}))
+    assert env.client.get(url, params={"task_id": a}).json()["posted"] is None  # another board's card
 
 
 @pytest.mark.parametrize("params,code", [

@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Epoch for Hermes Desktop: headless preview</title>
+<!--
+  Renders the shipped desktop/plugin.js outside Desktop, for screenshots and layout checks.
+  ?theme=dark|light   ?state=data|empty|nohint|error|skeleton|settings
+  The tokens below follow apps/desktop/src/styles.css (Hermes Desktop): the light seeds are its
+  defaults; the dark seeds stand in for a dark theme, since Desktop sets those at runtime.
+-->
+<style>
+:root{--theme-foreground:#17171a;--theme-midground:#0053fd;--theme-background:#ffffff;--theme-elevated-seed:#ffffff;--theme-mix-elevated:28%;
+  --theme-stroke-secondary-accent-mix:16%;--theme-stroke-tertiary-accent-mix:10%;--theme-control-hover-accent-mix:6%;--theme-control-active-accent-mix:8%;
+  --ui-red:#cf2d56;--ui-green:#1f8a65;color-scheme:light}
+:root.dark{--theme-foreground:#e6e7eb;--theme-midground:#5b93ff;--theme-background:#111214;--theme-elevated-seed:#1a1c21;--theme-mix-elevated:46%;
+  --ui-red:#e75e78;--ui-green:#55a583;color-scheme:dark}
+:root{--ui-base:var(--theme-foreground);--ui-accent:var(--theme-midground);
+  --ui-text-primary:color-mix(in srgb,var(--ui-base) 94%,transparent);--ui-text-secondary:color-mix(in srgb,var(--ui-base) 74%,transparent);
+  --ui-text-tertiary:color-mix(in srgb,var(--ui-base) 54%,transparent);
+  --ui-bg-primary:var(--theme-background);--ui-bg-elevated:var(--theme-elevated-seed);
+  --ui-bg-card:color-mix(in srgb,var(--ui-accent) 4%,color-mix(in srgb,var(--ui-base) 4%,var(--theme-background)));
+  --ui-stroke-secondary:color-mix(in srgb,var(--ui-accent) var(--theme-stroke-secondary-accent-mix),color-mix(in srgb,var(--ui-base) 12%,transparent));
+  --ui-stroke-tertiary:color-mix(in srgb,var(--ui-accent) var(--theme-stroke-tertiary-accent-mix),color-mix(in srgb,var(--ui-base) 8%,transparent));
+  --ui-control-hover-background:color-mix(in srgb,var(--ui-accent) var(--theme-control-hover-accent-mix),transparent);
+  --ui-control-active-background:color-mix(in srgb,var(--ui-accent) var(--theme-control-active-accent-mix),transparent)}
+html,body{height:100%;margin:0}
+body{background:var(--theme-background);color:var(--ui-text-primary);font:13.5px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
+#host{height:100vh}
+</style>
+<script type="importmap">
+{"imports":{
+  "react":"https://esm.sh/react@19.3.1",
+  "react/jsx-runtime":"https://esm.sh/react@19.3.1/jsx-runtime",
+  "react-dom/client":"https://esm.sh/react-dom@19.3.1/client",
+  "@hermes/plugin-sdk":"./sdk.mjs"
+}}
+</script>
+<script type="module" src="./main.mjs"></script>
+<div id="host"></div>
+<pre id="metrics" hidden></pre>

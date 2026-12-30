@@ -609,6 +609,16 @@ def test_plugin_imports_no_private_hermes_modules():
     assert "kanban_db" not in src
 
 
+def test_desktop_backend_imports_no_private_hermes_modules():
+    """Catalog rule 9: the page's backend reads Kanban through ctx.dispatch_tool, never an internal."""
+    src = (PLUGIN_DIR / "dashboard" / "plugin_api.py").read_text()
+    # The published read-only config loader is the sole Hermes import.
+    imports = re.findall(r"^\s*(?:from|import)\s+(hermes_cli[\w.]*)", src, re.M)
+    assert imports == ["hermes_cli.config"]
+    assert "kanban_db" not in src
+    assert "mod._kanban(tool, args)" in src
+
+
 # ---------------------------------------------------------------- catalog gates (0.7.0)
 
 

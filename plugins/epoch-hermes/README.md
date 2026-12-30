@@ -6,7 +6,7 @@ P50/P90 estimates on your Hermes Kanban board, calibrated against the actuals yo
 
 ![Epoch for Hermes Kanban](docs/banner.png)
 
-> **Disclosure.** This plugin shells out to `npx -y @kyanitelabs/epoch@0.8.0` (downloads Epoch
+> **Disclosure.** This plugin shells out to `npx -y @kyanitelabs/epoch@0.9.0` (downloads Epoch
 > from npm on first run; needs **Node >= 22** and `npx` on `PATH`). The child process gets a
 > **scrubbed environment**: only the variables listed under "Environment passed to Epoch" below.
 > Your parent environment, API keys and Hermes secrets are never passed through. The ledger and run bindings live under
@@ -16,11 +16,13 @@ P50/P90 estimates on your Hermes Kanban board, calibrated against the actuals yo
 > access, and no API key. The task title (first 80 chars) and its `epoch:` hint go only to the
 > local CLI. Hook work runs on a short-lived background thread.
 
-> **Host dependency.** The Desktop dashboard backend (`dashboard/plugin_api.py`) reads Kanban through
-> Hermes internals (`hermes_cli.kanban_db`, `kanban_db_connect`, `kanban_db_boards`) and your plugin
-> settings through `hermes_cli.config`. These are not a public Hermes API. If they are missing or
-> renamed, `/tasks` answers with an empty list and a "Kanban is not available" note, `/forecast`
-> answers 503, and the hooks, the `/epoch` command and the tool keep working.
+> **Host dependency.** The Desktop dashboard backend (`dashboard/plugin_api.py`) reads Kanban through Hermes'
+> public plugin surface only: `ctx.dispatch_tool` with `kanban_list` and `kanban_show`, the same calls the
+> hooks make. Hermes has no public way to list boards, so the page shows the default board, every board
+> Epoch has estimated on, and any board named in the `boards` setting. Each card's body is read with
+> `kanban_show` only when its title carries no hint. If the Kanban tools are missing, `/tasks` answers with
+> an empty list and the page says that Kanban is not available; `/forecast` answers 503, and the hooks,
+> the `/epoch` command and the tool keep working.
 
 | Surface | What it does |
 |---|---|
@@ -45,8 +47,9 @@ Node >= 22 and `npx` on PATH. No API key or secret. The first claim may take a f
 
 | Setting | Default | |
 |---|---|---|
-| `epoch_command` | `npx -y @kyanitelabs/epoch@0.8.0` | Set to `epoch` if installed globally. |
+| `epoch_command` | `npx -y @kyanitelabs/epoch@0.9.0` | Set to `epoch` if installed globally. |
 | `epoch_data_dir` | unset → `<HERMES_HOME>/plugin-data/epoch` | Epoch ledger + run bindings (passed as `EPOCH_DATA_DIR`). The default resolves to the root Hermes home even under `profiles/<name>`, so dispatcher and worker share it. Set `~/.epoch` to reuse a standalone Epoch ledger. An `EPOCH_DATA_DIR` env var is honored when this is unset. |
+| `boards` | unset | Comma-separated slugs of extra Kanban boards for the Desktop page. The default board and every board Epoch has estimated on are always listed. |
 | `comment_on_claim` | `true` | Post the estimate comment. |
 | `record_actuals` | `true` | Record wall-clock actuals on completion. |
 | `iterations` | `5000` | Monte Carlo iterations. |
@@ -84,17 +87,38 @@ Events contain only refresh signals or bounded view/card ids; they carry no task
 Check that Epoch is on in Desktop Capabilities -> Plugins; enabling the pane is the one step a person does, then the agent can open it with `epoch_show`.
 `/epoch status` repeats this guidance without claiming a Desktop listener is connected; older Hermes builds without the event bridge keep the estimation tools working.
 
-Hermes Desktop gets an **Epoch** page (sidebar: Epoch). Pick an open Kanban card with an
-`epoch: o/m/p` hint and it draws the Monte Carlo spread: a histogram, a "chance done by" curve or
-50 equally likely outcomes, with P10–P95 markers, the P50–P90 likely range, the risks that could
-push it out, and estimate-vs-actual from your ledger. Chart settings (colour, bar style, markers,
-units) stay with you. Cards that already have an estimate show a `P50 · P90` badge on the board.
+Hermes Desktop gets an **Epoch** page (sidebar: Epoch). The header names the page; the card picker and
+Refresh sit on the right. Pick an open Kanban card with an `epoch: o/m/p` hint and the page reads:
 
-![Epoch Desktop pane](docs/desktop-pane.png)
+- **The forecast.** "Likely done in 2.5 days. 9 in 10 runs finish within 3.9 days." Beside it, the
+  **spread ribbon** draws that sentence: each tick is 2% of the simulated runs, and the band is cut at
+  P10, P50, P90 and P95, so the share of runs in each stretch can be seen. Hover a stretch for its range.
+- **Percentile tiles with a comparison.** P50 shows how far the live estimate has moved from the one
+  posted on claim; P90 shows how many recorded runs finished within their own P90. With neither, a tile
+  says how to read its percentile.
+- **The chart**, in the height that is left: a histogram, a "chance done by" curve or 50 equally likely
+  outcomes. Chart settings (colour, bar style, markers, shading, units) open from the button on the
+  chart and stay with you.
+- **Risks and estimate-vs-actual** from your ledger.
 
-That render uses sample data. Viewing a chart never writes the ledger: each forecast runs in a
-throwaway data dir with a fixed seed, so the same hint always draws the same chart. The full
-spread needs Epoch 0.8 or later; older Epochs show the percentiles only.
+Cards that already have an estimate show a `P50 · P90` badge on the board.
+
+| Light | Dark |
+|---|---|
+| ![Epoch Desktop pane, light](docs/desktop-light.png) | ![Epoch Desktop pane, dark](docs/desktop-dark.png) |
+
+With no open cards, the page says so and makes the hint the next action; chart settings wait until
+there is a chart. A board that cannot be read shows its cause, the fix and Retry in place. While the
+forecast runs, placeholders hold the shape of the loaded page.
+
+![Epoch Desktop pane, empty](docs/desktop-empty.png)
+
+The renders use sample data: invented cards and a forecast the Epoch CLI produced with a fixed seed
+(design notes and measured contrast: [`docs/DESIGN-PREFLIGHT.md`](docs/DESIGN-PREFLIGHT.md)). Viewing a
+chart never writes the ledger: each forecast runs in a throwaway data dir with a fixed seed, so the same
+hint always draws the same chart. The full spread needs Epoch 0.8 or later; older Epochs show the
+percentiles only. The page carries its own typefaces (Chakra Petch for the wordmark and numbers, a mono
+for units and axes); see [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
 
 The page's backend lives in the plugin on the Hermes host (`/api/plugins/epoch/*`). The page itself
 loads from `~/.hermes/desktop-plugins/epoch-hermes/plugin.js` (the folder takes the plugin's install name) on the machine running Desktop. When Desktop
@@ -128,8 +152,10 @@ plugin, ledger and Epoch CLI stay on the Hermes host.
   So at load, on new claims and on dispatcher ticks at most every 10 minutes, the plugin checks up to 25 unrecorded
   runs against the board, logs a WARNING for each one that completed, and records it.
 - **Public Hermes surface only.** Board reads and writes go through `ctx.dispatch_tool`
-  (`kanban_show`, `kanban_comment`). Background threads run under `contextvars.copy_context()`,
-  so the event's profile settings and state follow the job.
+  (`kanban_show`, `kanban_comment`, and `kanban_list` for the Desktop page's card list). Background
+  threads run under `contextvars.copy_context()`, so the event's profile settings and state follow
+  the job. The plugin imports no Hermes internal; `hermes plugins validate` reports no private core
+  imports.
 
 ## Demo
 
@@ -149,6 +175,8 @@ Needs `pytest` and `hypothesis` (the binding state-machine property test).
 python -m pytest plugins/epoch-hermes/tests               # unit + fake-Epoch regression tests
 HERMES_AGENT_SRC=/path/to/hermes-agent python -m pytest plugins/epoch-hermes/tests   # + real Hermes, separate processes
 node --experimental-vm-modules plugins/epoch-hermes/tests/test_pane_events.mjs   # shipped Desktop ESM + REST races
+node plugins/epoch-hermes/scripts/desktop-preview/render.mjs   # headless: screenshots + layout checks (needs Chrome)
+python plugins/epoch-hermes/scripts/desktop_fonts.py check     # the page embeds desktop/fonts/*.woff2
 ```
 
 ## Privacy

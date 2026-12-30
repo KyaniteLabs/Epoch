@@ -7,7 +7,7 @@ import vm from 'node:vm'
 const tick = async () => { await Promise.resolve(); await Promise.resolve() }
 
 async function harness({ badges = true, events = true } = {}) {
-  const handlers = new Map(), disposal = [], requests = [], navigated = [], saved = new Map(), contributions = new Map(), timers = new Map()
+  const handlers = new Map(), disposal = [], requests = [], navigated = [], saved = new Map(), contributions = new Map(), timers = new Map(), styles = []
   const states = [], effects = [], pendingEffects = []
   let cursor = 0, tree, page
   const hook = init => {
@@ -43,7 +43,7 @@ async function harness({ badges = true, events = true } = {}) {
   }
   let timerId = 0
   const context = vm.createContext({ setTimeout: fn => { const id = ++timerId; timers.set(id, fn); return id },
-    clearTimeout: id => timers.delete(id), document: { createElement: () => ({ dataset: {}, remove() {} }),
+    clearTimeout: id => timers.delete(id), document: { createElement: () => { const el = { dataset: {}, textContent: '', remove() {} }; styles.push(el); return el },
     head: { appendChild() {} }, hidden: false } })
   const mod = new vm.SourceTextModule(await readFile(new URL('../desktop/plugin.js', import.meta.url), 'utf8'), { context })
   const modules = { '@hermes/plugin-sdk': sdk, react, 'react/jsx-runtime': { jsx, jsxs: jsx } }
@@ -55,22 +55,39 @@ async function harness({ badges = true, events = true } = {}) {
   })
   await mod.evaluate()
   mod.namespace.default.register(ctx)
+  const walk = node => !node || typeof node !== 'object' ? []
+    : [node, ...[node.props?.children].flat(Infinity).flatMap(child => walk(child))]
   const render = () => {
     cursor = 0
+    children.clear()
     const el = page()
     tree = el.type(el.props)
     for (const run of pendingEffects.splice(0)) run()
     return tree
   }
   const emit = (name, payload) => handlers.get(`plugin.epoch.${name}`)?.({ payload })
-  const walk = node => !node || typeof node !== 'object' ? []
-    : [node, ...[node.props?.children].flat(Infinity).flatMap(child => walk(child))]
-  return { ctx, requests, navigated, emit, render, saved, handlers, contributions, nodes: () => walk(tree),
+  // Run one component of the last rendered page (its hooks live after the page's own), once per
+  // render: a second run would get fresh hook slots and read stale state.
+  const children = new Map()
+  const child = name => {
+    if (children.has(name)) return children.get(name)
+    const node = walk(tree).find(n => n.type?.name === name)
+    const out = node ? node.type(node.props) : null
+    const flat = out && (Array.isArray(out) ? out : [out]).flatMap(walk)
+    children.set(name, flat)
+    return flat
+  }
+  const text = nodes => nodes.filter(n => typeof n.props?.children === 'string').map(n => n.props.children)
+  return { ctx, requests, navigated, emit, render, saved, handlers, contributions, styles, child, text, walk, nodes: () => walk(tree),
     flushTimers: () => { const pending = [...timers.values()]; timers.clear(); pending.forEach(fn => fn()) },
     unmount: () => { for (const e of effects) e?.drop?.() },
     remount: () => { states.length = 0; effects.length = 0; pendingEffects.length = 0; render() },
     dispose: () => { for (const fn of disposal) fn() } }
 }
+
+const FORECAST = { ok: true, title: 'Ship CSV export', hint: { optimistic: 8, most_likely: 16, pessimistic: 40 },
+  percentiles_days: { p10: 1.6, p50: 2.1, p80: 2.9, p90: 3.4, p95: 3.9 }, iterations: 5000, seed: 42,
+  distribution: { edges: [1.2, 1.6, 2, 2.4, 2.8, 3.2, 3.6, 4], counts: [60, 420, 1100, 1250, 900, 520, 250] } }
 
 test('show opens the route before mount, replays view/card, and cleans up on unload', async () => {
   const h = await harness({ badges: false })
@@ -270,12 +287,202 @@ test('a handled show request does not override later manual choices on remount',
   h.render()
   h.requests.find(r => r.path === '/tasks').resolve({ tasks })
   await tick(); h.render()
+  h.requests.filter(r => r.path.startsWith('/forecast')).at(-1).resolve(FORECAST)
+  await tick(); h.render()
   h.nodes().find(n => n.type === 'select').props.onChange({ target: { value: 'default\u0000t_a' } })
-  h.nodes().find(n => n.type?.name === 'Settings').props.s.set({ view: 'bars' })
+  await tick(); h.render()
+  h.requests.filter(r => r.path.startsWith('/forecast')).at(-1).resolve(FORECAST)
+  await tick(); h.render()
+  h.nodes().find(n => n.type?.name === 'Chart').props.s.set({ view: 'bars' }) // a later manual choice
   h.unmount(); h.remount()
   h.requests.filter(r => r.path === '/tasks').at(-1).resolve({ tasks })
   await tick(); h.render()
   assert.equal(h.saved.get('chart').view, 'bars')
   assert.equal(h.nodes().find(n => n.type === 'select').props.value, 'default\u0000t_a')
+  h.unmount(); h.dispose()
+})
+
+// ---------------------------------------------------------------- issue 331: the page around the forecast
+
+const CARD = { board: 'default', id: 't_a', title: 'Ship CSV export', hint: {} }
+
+async function loaded(h, { forecast = FORECAST, history = [] } = {}) {
+  h.render()
+  h.requests.find(r => r.path === '/tasks').resolve({ tasks: [CARD], iterations: 5000 })
+  h.requests.find(r => r.path === '/history').resolve({ items: history })
+  await tick(); h.render()
+  h.requests.filter(r => r.path.startsWith('/forecast')).at(-1).resolve(forecast)
+  await tick(); h.render()
+}
+
+test('the header carries the Epoch mark, wordmark and descriptor beside the card picker', async () => {
+  const h = await harness({ badges: false })
+  h.render()
+  const of = c => h.nodes().find(n => n.props?.className === c)
+  assert.equal(of('ep-word').props.children, 'Epoch')
+  assert.equal(of('ep-desc').props.children, 'How long a Kanban card could take')
+  assert.ok(h.nodes().some(n => n.type === 'header' && n.props.className === 'ep-head'))
+  assert.ok(h.nodes().some(n => n.type?.name === 'Mark'))
+  assert.equal(h.nodes().find(n => n.type === 'select').props['aria-label'], 'Kanban card')
+  h.unmount(); h.dispose()
+})
+
+test('with data the chart row takes the height that is left, so the page fills the pane', async () => {
+  const h = await harness({ badges: false })
+  assert.match(h.styles[0].textContent, /\.ep-body\{[^}]*grid-template-rows:auto auto minmax\(240px,1fr\) auto;/)
+  await loaded(h)
+  const body = h.nodes().find(n => n.props?.className === 'ep-body')
+  assert.equal(body.props.className, 'ep-body')
+  const [hero, tiles, chart, duo] = body.props.children
+  assert.equal(hero.props.className, 'ep-hero')
+  assert.equal(tiles.type.name, 'Tiles')
+  assert.equal(chart.type.name, 'Chart')
+  assert.equal(duo.props.className, 'ep-duo')
+  assert.ok(h.nodes().some(n => n.props?.className === 'ep-lead'))
+  h.unmount(); h.dispose()
+})
+
+test('the spread ribbon cuts the simulated runs at P10, P50, P90 and P95', async () => {
+  const h = await harness({ badges: false })
+  await loaded(h)
+  const ribbon = h.child('Ribbon')
+  assert.equal(ribbon.filter(n => n.type === 'polygon').length, 5)
+  assert.equal(ribbon.filter(n => n.type === 'line' && n.props.strokeWidth === 1.5).length, 50) // one tick per 2% of runs
+  const labels = ribbon.filter(n => n.type === 'text').map(n => n.props.children)
+  for (const key of ['0d', 'P10 1.6d', 'P50 2.1d', 'P90 3.4d', 'P95 3.9d']) assert.ok(labels.includes(key), key)
+  assert.match(ribbon.find(n => n.type === 'svg').props['aria-label'], /4 in 10 land between P50 2\.1d and P90 3\.4d/)
+  h.unmount(); h.dispose()
+})
+
+test('tiles compare the spread with the estimate posted on claim, then with recorded runs', async () => {
+  const h = await harness({ badges: false })
+  await loaded(h)
+  const tiles = (posted, hist) => {
+    const n = h.nodes().find(x => x.type?.name === 'Tiles')
+    return h.walk(n.type({ ...n.props, posted, hist })).filter(x => x.type === 'em').map(x => [x.props.className, x.props.children])
+  }
+  // Posted on claim: P50 12h, P90 27.2h. The live P50 is 0.6d later; the live P90 is unchanged.
+  const posted = { board: 'default', p50_hours: 12, p90_hours: 27.2 }
+  assert.deepEqual(tiles(posted, []).slice(0, 4), [[undefined, '1 run in 10 finishes sooner'], ['up', '+0.6d since the 1.5d posted on claim'],
+    [undefined, '4 runs in 5 finish by here'], [undefined, 'Same as the 3.4d posted on claim']])
+  // Recorded runs answer for P90 first: 2 of 3 finished within their own P90.
+  const runs = [{ p50_days: 1, p90_days: 2, actual_days: 1.5 }, { p50_days: 2, p90_days: 4, actual_days: 5 },
+    { p50_days: 3, p90_days: 6, actual_days: 4 }]
+  assert.ok(tiles(posted, runs)[3][1].startsWith('2 of 3 recorded runs finished within their P90'))
+  assert.equal(tiles(posted, runs)[3][0], 'up')
+  // No posted estimate: the reference class speaks for P50 (actual/P50 ratios 1.33, 1.5 and 2.5).
+  assert.equal(tiles(null, runs)[1][1], 'Recorded runs took a median 1.5× their P50')
+  h.unmount(); h.dispose()
+})
+
+test('chart settings open from a control on the chart and never appear on the empty page', async () => {
+  const h = await harness({ badges: false })
+  h.render()
+  h.requests.find(r => r.path === '/tasks').resolve({ tasks: [] })
+  await tick(); h.render()
+  assert.ok(h.nodes().some(n => n.props?.children === 'No open Kanban cards.'))
+  assert.ok(!h.nodes().some(n => n.type?.name === 'Chart'))
+  h.nodes().find(n => n.type === 'button' && n.props.children === 'Refresh').props.onClick()
+  h.render()
+  h.requests.filter(r => r.path === '/tasks').at(-1).resolve({ tasks: [CARD], iterations: 5000 })
+  h.requests.filter(r => r.path === '/history').at(-1).resolve({ items: [] })
+  await tick(); h.render()
+  h.requests.filter(r => r.path.startsWith('/forecast')).at(-1).resolve(FORECAST)
+  await tick(); h.render()
+  const toggle = () => h.child('Chart').find(n => n.type === 'button' && n.props['aria-label'] === 'Chart settings')
+  assert.equal(toggle().props['aria-expanded'], false)
+  assert.ok(!h.child('Chart').some(n => n.type?.name === 'Settings'))
+  toggle().props.onClick(); h.render()
+  assert.equal(toggle().props['aria-expanded'], true)
+  assert.ok(h.child('Chart').some(n => n.type?.name === 'Settings'))
+  toggle().props.onClick(); h.render()
+  assert.equal(toggle().props['aria-expanded'], false)
+  h.unmount(); h.dispose()
+})
+
+test('the empty page makes the hint syntax the next action', async () => {
+  const h = await harness({ badges: false })
+  h.render()
+  h.requests.find(r => r.path === '/tasks').resolve({ tasks: [] })
+  await tick(); h.render()
+  assert.equal(h.child('HintCard').find(n => n.type === 'code').props.children, 'epoch: 2/4/10h')
+  assert.ok(h.nodes().some(n => n.type === 'button' && n.props.children === 'Check again'))
+  h.unmount(); h.dispose()
+})
+
+test('a board that cannot be read shows its cause, the fix and a retry', async () => {
+  const h = await harness({ badges: false })
+  h.render()
+  const why = "ghost: kanban board 'ghost' does not exist; create it with `hermes kanban boards create ghost`"
+  h.requests.find(r => r.path === '/tasks').resolve({ tasks: [CARD], errors: [why] })
+  await tick(); h.render()
+  const panel = h.nodes().find(n => n.type?.name === 'ErrorPanel')
+  assert.equal(panel.props.cause, why)
+  assert.equal(panel.props.fix[1].props.children, 'boards')
+  assert.match(panel.props.fix.at(-1), /setting\.$/)
+  panel.props.onRetry(); h.render()
+  assert.equal(h.requests.filter(r => r.path === '/tasks').length, 2)
+  h.unmount(); h.dispose()
+})
+
+test('an unreachable backend shows a fix and a retry instead of a bare error line', async () => {
+  const h = await harness({ badges: false })
+  h.render()
+  h.requests.find(r => r.path === '/tasks').reject(new Error('plugin backend not loaded'))
+  await tick(); h.render()
+  const panel = h.nodes().find(n => n.type?.name === 'ErrorPanel')
+  assert.equal(panel.props.title, 'Could not reach the Epoch backend.')
+  assert.equal(panel.props.cause, 'plugin backend not loaded')
+  assert.match(panel.props.fix, /Capabilities -> Plugins/)
+  panel.props.onRetry(); h.render()
+  assert.equal(h.requests.filter(r => r.path === '/tasks').length, 2)
+  h.unmount(); h.dispose()
+})
+
+test('a failed forecast names the cause and retries the run', async () => {
+  const h = await harness({ badges: false })
+  h.render()
+  h.requests.find(r => r.path === '/tasks').resolve({ tasks: [CARD] })
+  await tick(); h.render()
+  h.requests.filter(r => r.path.startsWith('/forecast')).at(-1).resolve({ ok: false, hint: {}, error: 'exited 2: kaboom' })
+  await tick(); h.render()
+  const panel = h.nodes().find(n => n.type?.name === 'ErrorPanel')
+  assert.equal(panel.props.title, 'Epoch could not run the forecast.')
+  assert.equal(panel.props.cause, 'exited 2: kaboom')
+  assert.match(panel.props.fix, /epoch_command/)
+  panel.props.onRetry(); h.render()
+  assert.equal(h.requests.filter(r => r.path.startsWith('/forecast')).length, 2)
+  h.unmount(); h.dispose()
+})
+
+test('loading placeholders match the loaded layout and say what is running', async () => {
+  const h = await harness({ badges: false })
+  h.render()
+  h.requests.find(r => r.path === '/tasks').resolve({ tasks: [CARD], iterations: 5000 })
+  h.requests.find(r => r.path === '/history').resolve({ items: [] })
+  await tick(); h.render()
+  const sk = h.child('Skeleton')
+  const of = c => sk.filter(n => n.props?.className === c)
+  for (const c of ['ep-hero', 'ep-lead', 'ep-q', 'ep-duo']) assert.equal(of(c).length, 1, c)
+  assert.equal(of('ep-card').length, 3) // the chart and the two cards under it
+  assert.equal(of('ep-q')[0].props.children.length, 5)
+  assert.ok(h.text(sk).includes('Running 5,000 simulations…'))
+  h.unmount(); h.dispose()
+})
+
+test('both typefaces ship inside the page and land on headline, numbers, units and axes', async () => {
+  const h = await harness({ badges: false })
+  const css = h.styles[0].textContent
+  const faces = [...css.matchAll(/@font-face\{font-family:'([^']+)';font-weight:(\d+);font-display:swap;src:url\(data:font\/woff2;base64,([A-Za-z0-9+/=]+)\)/g)]
+  assert.deepEqual(faces.map(m => [m[1], m[2]]), [['Epoch Display', '700'], ['Epoch Mono', '400']])
+  for (const [, family, , data] of faces) // [whole match, family, weight, base64]
+    assert.equal(Buffer.from(data, 'base64').subarray(0, 4).toString('latin1'), 'wOF2', family)
+  assert.ok(!/https?:\/\/[^)'"]*\.(?:woff2?|ttf)/.test(css)) // nothing is fetched
+  assert.match(css, /\.ep-word\{font:700 17px\/1 var\(--ep-display\)/) // the wordmark
+  assert.match(css, /\.ep-lead h2 b\{font:700 23px\/1 var\(--ep-display\)/) // the headline numbers
+  assert.match(css, /\.ep-q \.v\{font:700 22px\/1\.1 var\(--ep-display\)/) // the percentile numbers
+  assert.match(css, /\.ep-q \.v i\{font:400 12px var\(--ep-mono\)/) // units
+  assert.match(css, /\.ep-chart text\{font-family:var\(--ep-mono\)/) // axes
+  assert.match(css, /\.ep-ribbon text\{font-family:var\(--ep-mono\)/)
   h.unmount(); h.dispose()
 })

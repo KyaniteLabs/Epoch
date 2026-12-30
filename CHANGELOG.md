@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-30
+
+The Hermes plugin's calibration release: a redesigned Desktop page that reads Kanban through Hermes' public plugin surface, plus the benchmark and lifecycle fixes below.
+
+### feat: the Epoch Desktop page, redesigned (epoch-hermes 0.9.0)
+
+- The page opens with a header that names it: the Epoch mark, wordmark and descriptor, with the card picker and Refresh on the right. A **spread ribbon** beside the headline draws the forecast as a picture: each tick is 2% of the simulated runs, and the band is cut at P10, P50, P90 and P95 so the share of runs in each stretch can be seen.
+- Percentile tiles carry a comparison. P50 shows how far the live estimate has moved from the one posted on claim; P90 shows how many recorded runs finished within their own P90. With neither, a tile says how to read its percentile.
+- Chart settings moved from a permanent rail to a control on the chart, and wait until there is a chart. The chart takes the height left under the forecast, so the page fills 1440×900 instead of leaving the bottom third empty.
+- Two typefaces ship inside the page as WOFF2 subsets under the SIL Open Font License: Chakra Petch, the Epoch wordmark face, on the wordmark and the numbers, and a mono on units and axes. `desktop/fonts/OFL.txt` and `THIRD-PARTY-NOTICES.md` carry the licences; `scripts/desktop_fonts.py` rebuilds and checks them.
+- A branded empty panel makes the hint syntax the next action. A board that cannot be read shows its cause, the fix and Retry in place. While a forecast runs, placeholders hold the shape of the loaded page.
+- Dark, light and empty screenshots are in `plugins/epoch-hermes/docs/`, rendered headlessly from sample data by `scripts/desktop-preview/render.mjs`, which also measures the layout. Design notes and measured contrast: `plugins/epoch-hermes/docs/DESIGN-PREFLIGHT.md`.
+
+### fix: the Desktop backend reads Kanban through Hermes' public plugin surface only
+
+- `dashboard/plugin_api.py` reached into three Hermes internals to list boards and read cards. It now calls `ctx.dispatch_tool` with `kanban_list` and `kanban_show`, the same path the hooks use, so `hermes plugins validate` reports no private core imports (catalog rule 9).
+- Hermes has no public way to list boards. The page lists the default board, every board Epoch has estimated on, and any board named in the new `boards` setting. A board that cannot be read is named with its fix instead of being dropped.
+- A card's body is read only when its title carries no hint. `kanban_list` returns at most 200 cards per status.
+- The manifest description now names `epoch_show` and `on_kanban_dispatch_tick`, and the npm pin is `@kyanitelabs/epoch@0.9.0` everywhere.
+
 - Hermes plugin demo: `python plugins/epoch-hermes/scripts/demo.py` posts a P50/P90 Kanban comment through the claim and complete hooks and finishes in under 90 seconds, without a Hermes gateway or `npx`. Catalog PR text for Simon is in `docs/catalog-pr.md`.
 ### fix: the public benchmark no longer reports unknown contributors as a headcount
 

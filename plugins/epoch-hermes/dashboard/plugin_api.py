@@ -1,12 +1,14 @@
 """Epoch Desktop backend, mounted at /api/plugins/epoch/.
 
-GET /tasks                      open Kanban cards on every board, and the `epoch: o/m/p` hint each carries
+GET /tasks                      open Kanban cards on the listed boards, and the `epoch: o/m/p` hint each carries
 GET /forecast?board=&task_id=   Monte Carlo for one card's hint, with the histogram when Epoch is >= 0.8
 GET /history                    estimate vs actual for runs this plugin recorded in its ledger
 GET /badges                     P50/P90 per task id, read from the estimates this plugin posted
 
-Read-only. A forecast runs against a throwaway EPOCH_DATA_DIR, so looking at a chart never
-adds a row to the ledger; /history and /badges only read the ledger and the run bindings.
+Every board read goes through Hermes' public plugin surface, ``ctx.dispatch_tool`` (``kanban_list``
+and ``kanban_show``), the same calls the hooks make; nothing here imports a Hermes internal. A
+forecast runs against a throwaway EPOCH_DATA_DIR, so looking at a chart never adds a row to the
+ledger; /history and /badges only read the ledger and the run bindings.
 """
 
 from __future__ import annotations
@@ -26,7 +28,11 @@ from fastapi import APIRouter, HTTPException
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 PLUGIN_ID = "epoch"
 SEED = 42
-OPEN_STATUSES_LAST = ("done", "archived", "cancelled", "canceled")
+DEFAULT_BOARD = "default"
+# Every Hermes board column except `done`. kanban_list takes one status per call and refuses a name
+# it does not know, so a busy board's open cards never fall off behind its finished ones.
+OPEN_STATUSES = ("triage", "todo", "scheduled", "ready", "running", "blocked", "review")
+LIST_LIMIT = 200  # kanban_list's ceiling per call
 MAX_TASKS = 300
 HISTORY_KEEP = 12
 HISTORY_TAIL_BYTES = 4 * 1024 * 1024  # read_history looks only at the newest few MB of each ledger file
@@ -57,9 +63,12 @@ def _plugin():
         if getattr(module, "_ctx", None) is not None:
             return module
         fallback = fallback or module
-    if fallback is not None:
-        return fallback
-    spec = importlib.util.spec_from_file_location(_PRIVATE, target)
+    return fallback if fallback is not None else _private()
+
+
+def _private():
+    """A private copy of the plugin module, for a host that has not loaded the plugin itself."""
+    spec = importlib.util.spec_from_file_location(_PRIVATE, (PLUGIN_DIR / "__init__.py").resolve())
     mod = importlib.util.module_from_spec(spec)
     sys.modules[_PRIVATE] = mod
     try:
@@ -94,62 +103,103 @@ def _settings(mod) -> Dict[str, Any]:
     return out
 
 
-def _boards() -> List[str]:
+class KanbanUnavailable(RuntimeError):
+    """Hermes has no kanban tools this plugin can call."""
+
+
+def _call(mod, tool: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    """One kanban tool call through the registered plugin's ``ctx.dispatch_tool``."""
+    if getattr(getattr(mod, "_ctx", None), "dispatch_tool", None) is None:
+        raise KanbanUnavailable("plugin not registered")
     try:
-        from hermes_cli import kanban_db_boards as kb  # type: ignore
+        return mod._kanban(tool, args)
+    except mod.BoardError as exc:
+        text = str(exc)
+        if text.startswith(f"{tool} unavailable") or "Unknown tool" in text:
+            raise KanbanUnavailable(text) from exc
+        raise
 
-        slugs = [b.get("slug") or b.get("name") for b in kb.list_boards(include_archived=False)
-                 if not b.get("archived")]
-        return [s for s in slugs if s] or ["default"]
-    except Exception:  # noqa: BLE001
-        return ["default"]
+
+def _reason(tool: str, exc: Exception) -> str:
+    """A tool error without its ``tool: `` prefixes (Hermes and the plugin each add one)."""
+    text, prefix = str(exc), f"{tool}: "
+    while text.startswith(prefix):
+        text = text[len(prefix):]
+    return text[:300]
 
 
-def _hint_fields(mod, title: str, body: str) -> Dict[str, Any]:
+def _binding_boards(bindings_path: Path) -> List[str]:
+    try:
+        data = json.loads(bindings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    return [key.split(":", 1)[0] for key, val in data.items()
+            if isinstance(val, dict) and key.count(":") >= 2]
+
+
+def _boards(mod, settings: Dict[str, Any]) -> List[str]:
+    """``default``, then every other board Epoch has posted an estimate on or the ``boards`` setting names.
+
+    Hermes has no public way to list boards. A board therefore appears here once Epoch has estimated
+    one of its cards, or as soon as a person adds its slug to ``boards``. A listed board that does not
+    exist is reported by name under ``errors`` (see ``list_open_tasks``), never dropped."""
+    data_dir = mod._epoch_data_dir(settings)
+    found = [DEFAULT_BOARD, *_binding_boards(data_dir / mod.BINDINGS_FILE),
+             *re.split(r"[,\s]+", str(settings.get("boards") or ""))]
+    boards: List[str] = []
+    for board in found:
+        if board and board not in boards and _BOARD_RE.match(board):
+            boards.append(board)
+    return boards
+
+
+def _hint_fields(mod, title: str, body: str = "") -> Dict[str, Any]:
     hint, problem = mod.find_hint(title or "", body or "")
     return {"hint": hint, "hint_error": problem}
 
 
-def list_open_tasks(mod, boards: Optional[List[str]] = None) -> Dict[str, Any]:
-    from hermes_cli import kanban_db  # type: ignore
-    from hermes_cli import kanban_db_connect as kbc  # type: ignore
-    from contextlib import closing
+def _body(mod, board: str, task_id: str) -> str:
+    """A card's body. kanban_list rows carry the title only, and a hint may sit in the body."""
+    try:
+        task = _call(mod, "kanban_show", {"task_id": task_id, "board": board}).get("task")
+    except mod.BoardError:  # noqa: BLE001 - listed a moment ago and unreadable now: the title decides
+        return ""
+    return str((task or {}).get("body") or "")
 
+
+def list_open_tasks(mod, boards: Optional[List[str]] = None) -> Dict[str, Any]:
     tasks: List[Dict[str, Any]] = []
     errors: List[str] = []
-    for board in boards or _boards():
-        try:
-            conn = kbc.connect(board=board)
-        except Exception as exc:  # noqa: BLE001 - one board must not hide the others
-            errors.append(f"{board}: {type(exc).__name__}")
-            continue
-        with closing(conn):
+    for board in boards or [DEFAULT_BOARD]:
+        rows: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        for status in OPEN_STATUSES:
             try:
-                # Ask per open status: one LIMIT over the whole board returns its oldest rows,
-                # done cards included, and a busy board's newer open cards fall off the end.
-                open_statuses = [s for s in sorted(getattr(kanban_db, "VALID_STATUSES", ()) or ())
-                                 if s not in OPEN_STATUSES_LAST]
-                rows = ([t for s in open_statuses for t in kanban_db.list_tasks(conn, status=s, limit=MAX_TASKS)]
-                        if open_statuses else kanban_db.list_tasks(conn))
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"{board}: {type(exc).__name__}")
-                continue
-            for t in rows:
-                if (t.status or "") in OPEN_STATUSES_LAST:
+                listed = _call(mod, "kanban_list", {"board": board, "status": status, "limit": LIST_LIMIT})
+            except mod.BoardError as exc:
+                # A status this Hermes no longer names is skipped; its cards cannot be listed either way.
+                if "status must be" in str(exc):
                     continue
-                tasks.append({"board": board, "id": t.id, "title": t.title or t.id, "status": t.status,
-                              "priority": t.priority or 0, **_hint_fields(mod, t.title, t.body)})
+                errors.append(f"{board}: {_reason('kanban_list', exc)}")
+                break
+            for t in listed.get("tasks") or []:
+                if isinstance(t, dict) and isinstance(t.get("id"), str):
+                    rows[t["id"]] = t
+        else:
+            for t in rows.values():
+                # The title decides first. Only a card whose title carries no hint attempt needs its body.
+                fields = _hint_fields(mod, t.get("title"))
+                if fields["hint"] is None and fields["hint_error"] is None:
+                    fields = _hint_fields(mod, t.get("title"), _body(mod, board, t["id"]))
+                tasks.append({"board": board, "id": t["id"], "title": t.get("title") or t["id"],
+                              "status": t.get("status"), "priority": t.get("priority") or 0, **fields})
     tasks.sort(key=lambda t: (t["hint"] is None, -int(t["priority"] or 0), t["title"].lower()))
     return {"tasks": tasks[:MAX_TASKS], "errors": errors}
 
 
-def _get_task(board: str, task_id: str):
-    from hermes_cli import kanban_db  # type: ignore
-    from hermes_cli import kanban_db_connect as kbc  # type: ignore
-    from contextlib import closing
-
-    with closing(kbc.connect(board=board)) as conn:
-        return kanban_db.get_task(conn, task_id)
+def _get_task(mod, board: str, task_id: str) -> Optional[Dict[str, Any]]:
+    return _call(mod, "kanban_show", {"task_id": task_id, "board": board}).get("task")
 
 
 def _num(v: Any) -> Optional[float]:
@@ -316,10 +366,11 @@ def _check_ref(board: str, task_id: str) -> None:
 @router.get("/tasks")
 def tasks():
     mod = _plugin()
-    iterations = _iterations(mod, _settings(mod))
+    settings = _settings(mod)
+    iterations = _iterations(mod, settings)
     try:
-        return {**list_open_tasks(mod), "iterations": iterations}
-    except (ImportError, AttributeError):  # host internals missing or renamed: show an empty list
+        return {**list_open_tasks(mod, _boards(mod, settings)), "iterations": iterations}
+    except KanbanUnavailable:  # no kanban tools in this Hermes: show an empty list and say why
         return {"tasks": [], "errors": ["Kanban is not available in this Hermes"], "degraded": True,
                 "iterations": iterations}
 
@@ -328,20 +379,28 @@ def tasks():
 def forecast(board: str = "default", task_id: str = ""):
     _check_ref(board, task_id)
     mod = _plugin()
+    settings = _settings(mod)
     try:
-        task = _get_task(board, task_id)
-    except (ImportError, AttributeError):
+        task = _get_task(mod, board, task_id)
+    except KanbanUnavailable:
         raise HTTPException(status_code=503, detail="Kanban is not available in this Hermes")
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"board {board}: {type(exc).__name__}")
-    if task is None:
+    except mod.BoardError as exc:
+        text = _reason("kanban_show", exc)
+        if "not found" in text:
+            raise HTTPException(status_code=404, detail="no such card")
+        raise HTTPException(status_code=502, detail=f"board {board}: {text}")
+    if not isinstance(task, dict) or not task.get("id"):
         raise HTTPException(status_code=404, detail="no such card")
-    head = {"board": board, "task_id": task.id, "title": task.title or task.id, "status": task.status}
-    fields = _hint_fields(mod, task.title, task.body)
+    head = {"board": board, "task_id": task["id"], "title": task.get("title") or task["id"],
+            "status": task.get("status")}
+    fields = _hint_fields(mod, head["title"], str(task.get("body") or ""))
     if not fields["hint"]:
         return {**head, **fields, "ok": False,
                 "error": "This card has no three-point hint. Add `epoch: 2/4/10h` to its title or body."}
-    return {**head, **fields, **run_forecast(mod, _settings(mod), task.title, fields["hint"])}
+    # The estimate Epoch posted when this card was claimed, for the page's "since claim" comparison.
+    posted = read_badges(mod._epoch_data_dir(settings) / mod.BINDINGS_FILE).get(task_id)
+    return {**head, **fields, **run_forecast(mod, settings, head["title"], fields["hint"]),
+            "posted": posted if posted and posted.get("board") == board else None}
 
 
 @router.get("/history")

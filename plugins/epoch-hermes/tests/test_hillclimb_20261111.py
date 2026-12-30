@@ -129,16 +129,17 @@ def test_lf2_docs_name_the_variables_that_reach_the_child(plugin):
 
 # ---------------------------------------------------------------- F01: version agreement
 def test_f01_manifest_version_and_changelog_agree():
-    """One story: the npm package and its tag are 0.8.0; the plugin ships as plugin.yaml says, and
-    everything since the tag sits under Unreleased (no released heading newer than the package)."""
+    """One story: the npm package, its changelog heading and the plugin's version all read the same,
+    nothing released is newer than the package, and the share-data refusal is recorded as shipping in it."""
     text = (PLUGIN_DIR / "plugin.yaml").read_text()
     version = re.search(r'^version: "(\d+\.\d+\.\d+)"$', text, re.M).group(1)
     root = PLUGIN_DIR.parent.parent
     package = json.loads((root / "package.json").read_text())["version"]
     changelog = (root / "CHANGELOG.md").read_text()
     released = re.findall(r"^## \[(\d+\.\d+\.\d+)\]", changelog, re.M)
-    assert released[0] == package, (released[:3], package)
+    assert released[0] == package == version, (released[:3], package, version)
     assert changelog.index("## [Unreleased]") < changelog.index(f"## [{package}]")
-    assert "share-data" in changelog[: changelog.index(f"## [{package}]")]
+    start = changelog.index(f"## [{package}]")
+    assert "share-data" in changelog[start: changelog.index("## [", start + 5)]
     readme = (PLUGIN_DIR / "README.md").read_text()
     assert "0.8.0 refuses" not in readme and f"{version} refuses" in readme
