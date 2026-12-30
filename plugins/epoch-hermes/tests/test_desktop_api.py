@@ -137,8 +137,12 @@ def test_cold_start_reads_all_active_boards_without_advancing_overdue_tasks(env,
     retired = tid(env.card("Archived-board card", board="retired"))
     boards.remove_board("retired")
     with closing(connect.connect(board="north_ops")) as conn:
-        conn.execute("UPDATE tasks SET status = 'scheduled', scheduled_until = ? WHERE id = ?",
-                     (int(time.time()) - 60, overdue))
+        # Older Hermes releases park the task and retain the reason. Timer-aware releases
+        # also parse the reason into an overdue deadline the dispatcher could wake.
+        assert db.schedule_task(conn, overdue, reason="SCHEDULED_UNTIL=2000-01-01T00:00:00Z")
+        task = db.get_task(conn, overdue)
+        if hasattr(task, "scheduled_until"):
+            assert 0 < task.scheduled_until < time.time()
 
     path = db.kanban_db_path(board="north_ops")
 
