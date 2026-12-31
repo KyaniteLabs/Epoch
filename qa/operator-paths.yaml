@@ -942,7 +942,7 @@ mcp_session:
     quote: 'Epoch exposes the same 26 tools through three interfaces:'
   - file: README.md
     line: 772
-    quote: '| `EPOCH_TOOLS` | `core` | MCP tools to expose: `core` (pert_estimate, monte_carlo_schedule, parse_duration, time_math, get_current_time, record_actual) or `all` (all 26). The CLI and HTTP server always expose everything. Not in the published 0.8.0 runtime: it ignores this variable and serves all 26. |'
+    quote: '| `EPOCH_TOOLS` | `core` | MCP tools to expose: `core` (pert_estimate, monte_carlo_schedule, parse_duration, time_math, get_current_time, record_actual) or `all` (all 26). The CLI and HTTP server always expose everything. The 0.9.0 runtime honors this variable; earlier runtimes serve all 26. |'
   - file: src/dispatcher/mcp-adapter.ts
     line: 52
     quote: '/** Tools an agent needs for everyday estimating; the default MCP surface (EPOCH_TOOLS=core). */'

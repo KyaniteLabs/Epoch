@@ -7,7 +7,7 @@
 Keywords: mcp-server, time-estimation, pert, cocomo-ii, monte-carlo, cost-estimation,
 sprint-forecast, token-cost, schedule-risk, ai-tools, claude-code, cursor, llm
 
-Install: claude mcp add epoch -- npx -y @kyanitelabs/epoch@0.8.0
+Install: claude mcp add epoch -- npx -y @kyanitelabs/epoch@0.9.0
 npm: https://www.npmjs.com/package/@kyanitelabs/epoch
 MCP Registry: https://registry.modelcontextprotocol.io/v0/servers/tech.kyanitelabs%2Fepoch/versions/latest
 Legacy MCP Registry id: io.github.KyaniteLabs/Epoch — version-locked-deprecated at 0.5.2
@@ -18,7 +18,7 @@ Agent skill: skills/epoch/SKILL.md, invoked as $epoch in compatible agent hosts
 
 # Epoch — Time Estimation MCP Server
 
-> @kyanitelabs/epoch v0.8.0 — 26 structured tools for grounded time estimation
+> @kyanitelabs/epoch v0.9.0 — 26 structured tools for grounded time estimation
 
 ## What
 
@@ -223,8 +223,8 @@ Health report on the feedback loop.
 
 ## Interfaces
 
-- **MCP**: `npx -y @kyanitelabs/epoch@0.8.0` (stdio transport)
-- **CLI**: `npx -y @kyanitelabs/epoch@0.8.0 <command> [options]`
+- **MCP**: `npx -y @kyanitelabs/epoch@0.9.0` (stdio transport)
+- **CLI**: `npx -y @kyanitelabs/epoch@0.9.0 <command> [options]`
 - **HTTP**: `http://localhost:3000/v1/tools/<tool-name>` (POST with JSON body)
 
 ## Telemetry

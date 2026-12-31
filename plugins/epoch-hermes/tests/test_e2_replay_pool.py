@@ -105,14 +105,8 @@ def test_job_is_not_run_when_the_claim_could_not_be_written(plugin, make_ctx, mo
     def boom(*args, **kwargs):
         raise OSError("disk full")
 
-    # Run the mutator (the claim succeeds in memory), then fail the write.
-    real_update = getattr(ctx.state, "update", None)
-    if callable(real_update):
-        def update_then_fail(key, mutator, default=None):
-            mutator(ctx.state.get(key, default) or {})
-            raise OSError("disk full")
-        monkeypatch.setattr(ctx.state, "update", update_then_fail)
-    monkeypatch.setattr(plugin, "_write_json_file", boom)
+    # The mutator runs (the claim succeeds in memory), then the state write fails.
+    monkeypatch.setattr(ctx.state, "set", boom)
     assert plugin._claim_for_start(job) is False
     for t in plugin._start_pool([job]):
         t.join(10)

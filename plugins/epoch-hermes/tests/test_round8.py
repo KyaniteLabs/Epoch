@@ -119,13 +119,13 @@ def test_e8_c1_does_not_start_job_when_outbox_enqueue_fails(
     executions = []
 
     class BrokenState:
-        def update(self, *args, **kwargs):
-            raise OSError("disk full")
-
         def get(self, *args, **kwargs):
             return {}
 
-    ctx.state = BrokenState()
+        def set(self, *args, **kwargs):
+            raise OSError("disk full")
+
+    ctx.services.state = BrokenState()
     monkeypatch.setattr(
         plugin,
         "_JOBS",

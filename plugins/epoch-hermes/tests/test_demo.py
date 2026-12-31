@@ -79,13 +79,13 @@ def test_resolve_epoch_command_never_picks_npx_by_default(monkeypatch, tmp_path)
         mod.resolve_epoch_command({"EPOCH_DEMO_COMMAND": "npx -y @kyanitelabs/epoch@0.7.0"})
 
 
-def test_plugin_uses_hermes_tool_api_and_has_no_hardcoded_secret():
+def test_plugin_declares_sdk_hooks_and_public_board_access_and_has_no_hardcoded_secret():
     src = (PLUGIN_DIR / "__init__.py").read_text()
     manifest = (PLUGIN_DIR / "plugin.yaml").read_text()
-    assert "ctx.dispatch_tool" in src or "dispatch_tool" in src
-    assert "kanban_show" in src and "kanban_comment" in src
-    assert "register_hook(\"kanban_task_claimed\"" in src
-    assert "register_hook(\"kanban_task_completed\"" in src
+    assert "plugin = Plugin()" in src and "hermes_sdk" in src
+    assert "kanban_show" in src and "kanban_comment" in src and "hermes kanban" in src
+    assert "@plugin.on(kanban.task.claimed)" in src
+    assert "@plugin.on(kanban.task.completed)" in src
     assert "requires_env: []" in manifest
     assert "auth.json" not in src
     assert "get_secret" not in src

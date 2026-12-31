@@ -3,8 +3,9 @@
 
 This is an in-process demo. It loads ``plugins/epoch-hermes`` and fires
 ``kanban_task_claimed`` / ``kanban_task_completed`` against a throwaway board.
-Board reads and writes go through the same ``ctx.dispatch_tool`` path the
-plugin uses in Hermes (``kanban_show``, ``kanban_comment``). No secret is
+Board reads and writes go through the plugin's one board seam, answered here by
+the throwaway board (in Hermes that seam runs the public ``hermes kanban`` CLI).
+No secret is
 required, so nothing is read from Hermes secret storage, ``auth.json``, or the
 environment beyond the Epoch child allow-list.
 
@@ -17,6 +18,10 @@ Engine, in order:
 1. ``EPOCH_DEMO_COMMAND`` when set to a local command (not ``npx``, not ``hermes``).
 2. This repo's built ``dist/index.js`` when Node can run it.
 3. ``tests/fake_epoch.py``, which returns deterministic percentiles.
+
+The plugin declares itself with ``hermes_sdk``. Where Hermes is installed the real package is
+used; otherwise ``tests/sdk_stub.py`` stands in for the handful of decorators and event types
+this plugin declares, so the demo still needs no Hermes install.
 
 Finishes in under 90 seconds or exits 2. Usage::
 
@@ -67,7 +72,23 @@ def _refuse_remote_command(command: str) -> None:
         )
 
 
+def _ensure_sdk() -> None:
+    """The real ``hermes_sdk`` when importable, else the tests' stand-in (same decorators)."""
+    try:
+        import hermes_sdk  # noqa: F401
+        return
+    except ModuleNotFoundError:
+        pass
+    stub = PLUGIN_DIR / "tests" / "sdk_stub.py"
+    spec = importlib.util.spec_from_file_location("epoch_demo_sdk_stub", stub)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # its dataclasses look their module up here (Python <= 3.13)
+    spec.loader.exec_module(module)
+    module.install()
+
+
 def load_plugin():
+    _ensure_sdk()
     name = f"epoch_hermes_demo_{uuid.uuid4().hex[:8]}"
     spec = importlib.util.spec_from_file_location(name, PLUGIN_DIR / "__init__.py")
     if spec is None or spec.loader is None:
@@ -148,38 +169,71 @@ class _State:
         with self._lock:
             self._data[key] = json.loads(json.dumps(value))
 
-    def update(self, key, mutator, default=None):
-        with self._lock:
-            current = self._data.get(key, default)
-            current = json.loads(json.dumps(current))
-            updated = mutator(current)
-            self._data[key] = json.loads(json.dumps(updated))
-            return json.loads(json.dumps(updated))
+
+class _Settings:
+    def __init__(self, settings: dict) -> None:
+        self._settings = settings
+
+    def get(self, key, default=None):
+        return self._settings.get(key, default)
+
+
+class _Policy:
+    @staticmethod
+    def check_write(path):
+        return None
+
+
+class _Services:
+    """What an activation hands the plugin: settings, state, and the profile's paths."""
+
+    def __init__(self, settings: dict, home: Path) -> None:
+        self.settings = _Settings(settings)
+        self.state = _State()
+        self.policy = _Policy()
+        self.profile_home = home
+        self.data_dir = home / "plugin-data" / "epoch"
 
 
 class _Ctx:
-    def __init__(self, board: _Board, settings: dict) -> None:
+    """Drives the plugin's declared hooks against the throwaway board."""
+
+    def __init__(self, board: _Board, settings: dict, home: Path) -> None:
         self.board = board
-        self.settings = settings
-        self.state = _State()
+        self.services = _Services(settings, home)
+        self.cleanups: list = []
         self.hooks: dict = {}
 
-    def get_config(self, key, default=None):
-        if key in self.settings:
-            return self.settings[key]
-        return default
-
-    def dispatch_tool(self, tool, args, **_):
+    def board_call(self, tool: str, args: dict) -> str:
         return self.board.dispatch(tool, args)
 
-    def register_hook(self, name, cb) -> None:
-        self.hooks[name] = cb
+    def on_unload(self, callback) -> None:
+        self.cleanups.append(callback)
 
-    def register_tool(self, name, **_kw) -> None:
-        return None
+    def spawn(self, coro, name=None):  # pragma: no cover - the plugin starts threads, not tasks
+        coro.close()
+        raise RuntimeError("the demo runs no event loop")
 
-    def register_command(self, name, **_kw) -> None:
-        return None
+    def unload(self) -> None:
+        while self.cleanups:
+            self.cleanups.pop()()
+
+
+def activate(plugin, ctx: _Ctx) -> _Ctx:
+    """Run the plugin's ``@plugin.setup``, then expose each declared hook in its native call shape."""
+    from hermes_sdk import HookContext, SetupContext
+
+    plugin._board_call = ctx.board_call
+    setup = plugin.plugin.initializer
+    assert setup is not None, "the plugin declares @plugin.setup"
+    setup(SetupContext("epoch", ctx.services, ctx.on_unload, ctx.spawn))
+    hook_ctx = HookContext("epoch", _services=ctx.services)
+    for sub in plugin.plugin.subscriptions:
+        if sub.hook.name == "on_kanban_dispatch_tick":
+            continue
+        ctx.hooks[sub.hook.name] = (
+            lambda sub=sub, **kw: sub.callback(hook_ctx, sub.hook.snapshot({"profile_name": "demo", **kw})))
+    return ctx
 
 
 def _prepare_home(root: Path) -> Path:
@@ -215,8 +269,7 @@ def main() -> int:
         "record_actuals": True,
         "allow_write_slash_on_gateway": False,
     }
-    ctx = _Ctx(board, settings)
-    plugin.register(ctx)
+    ctx = activate(plugin, _Ctx(board, settings, Path(os.environ["HERMES_HOME"])))
 
     title = "Write the Epoch catalog listing"
     body = "Draft the Hermes catalog PR for Simon.\nepoch: 2/4/10h"

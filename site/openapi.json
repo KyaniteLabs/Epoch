@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Epoch Time Estimation API",
-    "version": "0.8.0",
+    "version": "0.9.0",
     "description": "Structured time estimation for LLMs and AI agents. 26 tools across 6 layers."
   },
   "paths": {

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import PROFILE, calls, fake_cmd, load_plugin
+from conftest import PROFILE, FileState, calls, fake_cmd, load_plugin
 
 
 # --------------------------------------------------------------------------- #11 helpers
@@ -134,10 +134,7 @@ def test_f12_bom_prefixed_valid_state_is_not_wiped(plugin, tmp_path):
     assert data["other"] == {"keep": True}
     assert "claimed:-:old:1" in data["outbox"]
 
-    class Ctx:
-        state = type("S", (), {"path": path})()
-
-    plugin._ctx = Ctx()
+    plugin._services = FileState.services(plugin, path)
     plugin._outbox_put({"id": "claimed:-:new:2", "kind": "claimed", "task_id": "new",
                         "board": None, "run_id": 2, "attempts": 0})
     final = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -153,10 +150,7 @@ def test_f12_malformed_json_is_not_overwritten(plugin, tmp_path):
     with pytest.raises((RuntimeError, ValueError, json.JSONDecodeError)):
         plugin._read_json_file(path)
 
-    class Ctx:
-        state = type("S", (), {"path": path})()
-
-    plugin._ctx = Ctx()
+    plugin._services = FileState.services(plugin, path)
     plugin._outbox_put({"id": "claimed:-:x:1", "kind": "claimed", "task_id": "x",
                         "board": None, "run_id": 1, "attempts": 0})
     # File must remain untouched (outbox_update fails closed).

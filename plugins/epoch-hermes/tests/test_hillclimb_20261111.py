@@ -7,10 +7,13 @@ def test_outbox_write_failure_is_logged_at_warning(plugin, make_ctx, caplog):
     ctx = make_ctx({"default": {}})
 
     class Broken:
-        def update(self, *a, **k):
+        def get(self, *a, **k):
             raise OSError("disk full")
 
-    ctx.state = Broken()
+        def set(self, *a, **k):
+            raise OSError("disk full")
+
+    ctx.services.state = Broken()
     with caplog.at_level(logging.DEBUG, logger=plugin.logger.name):
         plugin._outbox_put({"id": "estimate:-:t1:1"})
     hits = [r for r in caplog.records if "outbox" in r.getMessage()]
@@ -37,28 +40,25 @@ FAKE = f"{sys.executable} {Path(__file__).parent / 'fake_epoch.py'}"
     "reference-class-estimate --task-type feature --complexity 3",
 ])
 def test_f13_gateway_refuses_ledger_reads_unless_opted_in(plugin, make_ctx, tmp_path, monkeypatch, raw):
-    monkeypatch.setenv("HERMES_PLATFORM", "telegram")
     make_ctx({"default": {"epoch_command": FAKE, "epoch_data_dir": str(tmp_path)}})
-    out = plugin._slash(raw)
+    out = plugin._slash(raw, platform="telegram")
     assert "ledger" in out and "gateway" in out and calls(tmp_path) == []
     make_ctx({"default": {"epoch_command": FAKE, "epoch_data_dir": str(tmp_path),
                           "allow_ledger_read_on_gateway": True}})
-    plugin._slash(raw)
+    plugin._slash(raw, platform="telegram")
     assert len(calls(tmp_path)) == 1
 
 
 def test_f13_gateway_still_allows_pure_calculators(plugin, make_ctx, tmp_path, monkeypatch):
-    monkeypatch.setenv("HERMES_PLATFORM", "telegram")
     make_ctx({"default": {"epoch_command": FAKE, "epoch_data_dir": str(tmp_path)}})
-    plugin._slash("pert-estimate --optimistic 1 --most-likely 2 --pessimistic 4")
-    plugin._slash("parse-duration 2h30m")
+    plugin._slash("pert-estimate --optimistic 1 --most-likely 2 --pessimistic 4", platform="telegram")
+    plugin._slash("parse-duration 2h30m", platform="telegram")
     assert [c["argv"][0] for c in calls(tmp_path)] == ["pert-estimate", "parse-duration"]
 
 
 def test_f13_local_use_is_unchanged(plugin, make_ctx, tmp_path, monkeypatch):
-    monkeypatch.setenv("HERMES_PLATFORM", "cli")
     make_ctx({"default": {"epoch_command": FAKE, "epoch_data_dir": str(tmp_path)}})
-    plugin._slash("get-pending-estimates")
+    plugin._slash("get-pending-estimates", platform="cli")
     assert [c["argv"][0] for c in calls(tmp_path)] == ["get-pending-estimates"]
 
 
@@ -129,16 +129,17 @@ def test_lf2_docs_name_the_variables_that_reach_the_child(plugin):
 
 # ---------------------------------------------------------------- F01: version agreement
 def test_f01_manifest_version_and_changelog_agree():
-    """One story: the npm package and its tag are 0.8.0; the plugin ships as plugin.yaml says, and
-    everything since the tag sits under Unreleased (no released heading newer than the package)."""
+    """One story: the npm package, its changelog heading and the plugin's version all read the same,
+    nothing released is newer than the package, and the share-data refusal is recorded as shipping in it."""
     text = (PLUGIN_DIR / "plugin.yaml").read_text()
     version = re.search(r'^version: "(\d+\.\d+\.\d+)"$', text, re.M).group(1)
     root = PLUGIN_DIR.parent.parent
     package = json.loads((root / "package.json").read_text())["version"]
     changelog = (root / "CHANGELOG.md").read_text()
     released = re.findall(r"^## \[(\d+\.\d+\.\d+)\]", changelog, re.M)
-    assert released[0] == package, (released[:3], package)
+    assert released[0] == package == version, (released[:3], package, version)
     assert changelog.index("## [Unreleased]") < changelog.index(f"## [{package}]")
-    assert "share-data" in changelog[: changelog.index(f"## [{package}]")]
+    start = changelog.index(f"## [{package}]")
+    assert "share-data" in changelog[start: changelog.index("## [", start + 5)]
     readme = (PLUGIN_DIR / "README.md").read_text()
     assert "0.8.0 refuses" not in readme and f"{version} refuses" in readme

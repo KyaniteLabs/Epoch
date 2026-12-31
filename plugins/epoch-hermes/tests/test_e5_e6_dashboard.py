@@ -29,6 +29,8 @@ def _client(api):
 
 def test_dashboard_degrades_when_host_kanban_cannot_be_imported(monkeypatch):
     api = _api()
+    # An unregistered plugin copy: whatever another test left in sys.modules must not answer for it.
+    monkeypatch.setattr(api, "_plugin", api._private)
     monkeypatch.setitem(sys.modules, "hermes_cli", None)
     c = _client(api)
     r = c.get("/tasks")

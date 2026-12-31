@@ -36,7 +36,7 @@ def test_shipped_skills_and_bundle_pin_the_runtime_version():
             for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 if re.search(r"@kyanitelabs/epoch(?![@\w/.-]|\s\d)", line):
                     unpinned.append(f"{path.relative_to(REPO)}:{n}")
-    assert not unpinned, f"unpinned @kyanitelabs/epoch (use @0.8.0): {unpinned}"
+    assert not unpinned, f"unpinned @kyanitelabs/epoch (use @0.9.0): {unpinned}"
 
 
 def test_epoch_tools_setting_is_honest_about_the_pinned_runtime():

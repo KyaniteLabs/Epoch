@@ -503,9 +503,9 @@ def test_f6_unfinished_job_survives_in_outbox_and_replays(plugin, board, make_ct
     plugin.wait_for_inflight(15)  # let the abandoned thread end (a killed process would not)
     box[f"claimed:-:{tid}:{rid}"]["lease_until"] = 0
     ctx.state.set("outbox", box)
-    from conftest import load_plugin
+    from conftest import activate, load_plugin
     fresh = load_plugin()
-    fresh.register(ctx)
+    activate(fresh, ctx)
     assert fresh.wait_for_inflight(15)
     assert sum("[epoch:estimate" in b for b in board.bodies(tid)) == 1  # no duplicate post
     assert ctx.state.get("outbox") == {}
@@ -601,12 +601,22 @@ def test_epoch_data_dir_setting_pins_the_ledger(plugin, make_ctx, tmp_path):
     assert (ledger / "calls.jsonl").exists()
 
 
-def test_plugin_imports_no_private_hermes_modules():
+def test_plugin_imports_only_the_public_sdk():
     src = (PLUGIN_DIR / "__init__.py").read_text()
-    # The optional, public Desktop bridge is the sole Hermes import.
-    imports = re.findall(r"^\s*(?:from|import)\s+(hermes_cli[\w.]*)", src, re.M)
-    assert imports == ["hermes_cli.plugin_events"]
-    assert "kanban_db" not in src
+    # The declaration is the public hermes_sdk; no other Hermes package is imported.
+    imports = re.findall(r"^\s*(?:from|import)\s+(hermes_\w+|tools|gateway|agent|cron|tui_gateway)(?:[.\w]*)", src, re.M)
+    assert set(imports) == {"hermes_sdk"} and len(imports) == 3 and "plugin = Plugin()" in src
+    assert "kanban_db" not in src and "discover_builtin_tools" not in src
+
+
+def test_desktop_manifest_discloses_internal_kanban_reads():
+    """Catalog Rule 9 keeps the Desktop's read-only exception visible on the shipped manifest."""
+    manifest = (PLUGIN_DIR / "plugin.yaml").read_text()
+    for module in ("kanban_db_boards", "kanban_db", "kanban_db_connect"):
+        assert re.search(rf"\b{module}\b", manifest)
+    assert "SQLite read-only mode" in manifest
+    assert "hermes kanban" in manifest and "ctx.dispatch_tool" not in manifest
+    assert "\n  boards:" not in manifest
 
 
 # ---------------------------------------------------------------- catalog gates (0.7.0)
@@ -669,35 +679,32 @@ def test_slash_refuses_unsafe_subcommands(plugin, make_ctx, tmp_path, raw, block
 
 
 def test_share_data_cannot_overwrite_files_from_gateway(plugin, make_ctx, tmp_path, monkeypatch):
-    monkeypatch.setenv("HERMES_PLATFORM", "telegram")
     victim = tmp_path / "notes.txt"
     victim.write_text("keep me")
     make_ctx({"default": {"epoch_command": f"{sys.executable} {Path(__file__).parent / 'fake_epoch.py'}",
                           "epoch_data_dir": str(tmp_path)}})
-    out = plugin._slash(f"share-data --output {victim}")
+    out = plugin._slash(f"share-data --output {victim}", platform="telegram")
     assert "not available" in out and calls(tmp_path) == []
     assert victim.read_text() == "keep me"
 
 
 def test_slash_ledger_writes_refused_on_gateway_unless_opted_in(plugin, make_ctx, tmp_path, monkeypatch):
-    monkeypatch.setenv("HERMES_PLATFORM", "telegram")
     cmd = f"{sys.executable} {Path(__file__).parent / 'fake_epoch.py'}"
     make_ctx({"default": {"epoch_command": cmd, "epoch_data_dir": str(tmp_path)}})
-    out = plugin._slash("record-actual --estimate-id x --actual-hours 2")
+    out = plugin._slash("record-actual --estimate-id x --actual-hours 2", platform="telegram")
     assert "disabled on gateway" in out and calls(tmp_path) == []
     make_ctx({"default": {"epoch_command": cmd, "epoch_data_dir": str(tmp_path),
                           "allow_write_slash_on_gateway": True}})
-    plugin._slash("record-actual --estimate-id x --actual-hours 2")
+    plugin._slash("record-actual --estimate-id x --actual-hours 2", platform="telegram")
     assert [c["argv"][0] for c in calls(tmp_path)] == ["record-actual"]
-    monkeypatch.setenv("HERMES_PLATFORM", "cli")
     make_ctx({"default": {"epoch_command": cmd, "epoch_data_dir": str(tmp_path)}})
-    plugin._slash("record-actual --estimate-id x --actual-hours 2")
+    plugin._slash("record-actual --estimate-id x --actual-hours 2", platform="cli")
     assert len(calls(tmp_path)) == 2
 
 
 def test_manifest_matches_catalog_gates():
     text = (PLUGIN_DIR / "plugin.yaml").read_text()  # CI venv has no PyYAML
-    assert re.search(r'^requires_hermes: ">=0\.21\.6"$', text, re.M)
+    assert re.search(r'^requires_hermes: ">=1\.1\.0"$', text, re.M)
     assert re.search(r"^  allow_write_slash_on_gateway:$", text, re.M)
     desc = re.search(r'^description: "(.*)"$', text, re.M).group(1)
     assert "plugin-data/epoch" in desc and "scrubbed" in desc

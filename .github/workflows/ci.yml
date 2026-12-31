@@ -130,15 +130,17 @@ jobs:
 
       - name: Hermes plugin tests (Python)
         # Native regression tests for plugins/epoch-hermes: fake-Epoch unit tests plus the
-        # auto_wallclock gate against the dist/ CLI built above. The real-Hermes multi-process
-        # e2e and desktop tests run in the epoch-hermes-plugin job below, under real Hermes.
+        # auto_wallclock gate against the dist/ CLI built above. The plugin is an hermes_sdk
+        # declaration, so this bare venv installs pydantic (its tool schemas) and the tests stand
+        # in for hermes_sdk with tests/sdk_stub.py. The real-Hermes multi-process e2e, desktop
+        # and SDK-host tests run in the epoch-hermes-plugin job below, under real Hermes.
         # test_real_epoch.py (the real-CLI test) runs on no other host or job, and it skips
         # itself when dist/ is missing, so a skip of it here fails the job.
         shell: bash
         run: |
           set -o pipefail
           python3 -m venv /tmp/epoch-hermes-venv
-          /tmp/epoch-hermes-venv/bin/pip install --quiet "pytest==8.4.2" "hypothesis==6.135.0" "ruff==0.15.12"
+          /tmp/epoch-hermes-venv/bin/pip install --quiet "pytest==8.4.2" "hypothesis==6.135.0" "ruff==0.15.12" "pydantic==2.14.4"
           /tmp/epoch-hermes-venv/bin/ruff check --select F --exclude plugins/epoch-hermes/tests plugins/epoch-hermes
           /tmp/epoch-hermes-venv/bin/python -m pytest plugins/epoch-hermes/tests -q -rs | tee /tmp/epoch-hermes-pytest.out
           if grep '^SKIPPED' /tmp/epoch-hermes-pytest.out | grep 'test_real_epoch.py'; then echo "real-CLI test skipped"; exit 1; fi
@@ -179,18 +181,20 @@ jobs:
   epoch-hermes-plugin:
     # The Hermes plugin under the Hermes release it is tested against: desktop API and
     # real-Hermes multi-process e2e tests, which the Node job above skips.
-    # Not a required check. PRs only. requires_hermes is ">=0.21.6", so it runs under the
-    # newest tested release and the v0.21.6 floor (moved here from Forgejo CI).
+    # Not a required check. PRs only. requires_hermes is ">=1.1.0" (the first release with
+    # hermes_sdk), so it runs under the newest tested release and the v1.1.0 floor (moved here
+    # from Forgejo CI). The plugin's board bridge runs the `hermes` console script this install
+    # puts beside the interpreter.
     name: Hermes plugin under Hermes ${{ matrix.hermes }}
     if: github.event_name == 'pull_request'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - hermes: v0.23.0
-            ref: 2bd378ed1b8d6bf2192cb26e0a55ff3091e6bd19
-          - hermes: v0.21.6
-            ref: 818c13be1dc4fd28987e1e881a9408224afd4535
+          - hermes: v1.1.2
+            ref: d8778557d325ba4ad5c7da02ec9717c7e7b72e66
+          - hermes: v1.1.0
+            ref: 064c0c9df2d1df27a813b5978bcd11fd757dcb2d
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 20
     steps:
@@ -211,14 +215,17 @@ jobs:
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - name: Install Hermes from its own lockfile
         run: uv sync --frozen --python 3.14 --directory .hermes-runtime
-      - name: Validate Epoch manifest with real Hermes
+      - name: Validate Epoch manifest with real Hermes (SDK required)
         shell: bash
         run: |
+          set -o pipefail
           PY="$PWD/.hermes-runtime/.venv/bin/python"
           uv pip install --python "$PY" pytest==8.4.2 hypothesis==6.135.0
           H=$(mktemp -d)
           HOME="$H" HERMES_AGENT_SRC="$PWD/.hermes-runtime" HERMES_PYTHON="$PY" \
             "$PY" -m pytest plugins/epoch-hermes/tests/test_real_plugin_validate.py -q
+          "$PY" -c "import sys; from hermes_cli.main import main; sys.exit(main())" plugins validate \
+            plugins/epoch-hermes --require-sdk | tail -3
       - name: Plugin tests under Hermes (fails on any unexpected skip)
         shell: bash
         run: |

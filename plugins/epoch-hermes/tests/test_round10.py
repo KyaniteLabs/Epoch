@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from conftest import fire
+
 
 @pytest.mark.parametrize(
     "phrase",
@@ -184,7 +186,14 @@ def test_r10_corrupt_state_notifies_for_both_job_kinds_and_requires_repair(
         board.complete(task_id, run_id)
     state_path = tmp_path / "state.json"
     state_path.write_text("{not-json", encoding="utf-8")
-    ctx.state = type("CorruptPluginState", (), {"path": state_path})()
+    class CorruptState:  # Hermes PluginState fails closed on a malformed file
+        def get(self, key, default=None):
+            raise RuntimeError(f"Cannot parse plugin state {state_path}: Expecting value")
+
+        def set(self, key, value):
+            raise RuntimeError(f"Cannot parse plugin state {state_path}: Expecting value")
+
+    ctx.services.state = CorruptState()
     ran = []
     monkeypatch.setattr(
         plugin,
@@ -198,9 +207,9 @@ def test_r10_corrupt_state_notifies_for_both_job_kinds_and_requires_repair(
     monkeypatch.setattr(plugin, "_maybe_replay", lambda: None)
 
     if kind == "claimed":
-        plugin._on_claimed(task_id, None, run_id)
+        fire(plugin, "kanban_task_claimed", task_id=task_id, run_id=run_id)
     else:
-        plugin._on_completed(task_id, None, run_id)
+        fire(plugin, "kanban_task_completed", task_id=task_id, run_id=run_id)
 
     comments = board.bodies(task_id)
     assert not ran
