@@ -4,6 +4,7 @@ Needs Hermes on the path (fastapi + hermes_cli); skipped otherwise.
 """
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import sqlite3
@@ -737,3 +738,53 @@ def test_rollup_answers_a_twenty_card_board_in_well_under_its_budget(env):
         elapsed_ms = (time.perf_counter() - started) * 1000
         assert r["estimated_cards"] == 20 and len(r["drivers"]) == 20
         assert elapsed_ms < 600, f"{workers} workers took {elapsed_ms:.0f} ms"
+
+
+# ---------------------------------------------------------------- icon
+
+ICON = "/api/plugins/epoch/icon"
+ICON_CACHE = "private, max-age=3600"  # behind the gateway's auth, so never public; it changes only with a plugin update
+DATA_URL = "data:image/png;base64,"
+
+
+def test_icon_serves_the_shipped_file_as_png(env):
+    shipped = (PLUGIN_DIR / "icon.png").read_bytes()
+    assert shipped.startswith(b"\x89PNG\r\n\x1a\n")
+    r = env.client.get(ICON)
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "image/png"
+    assert r.headers["cache-control"] == ICON_CACHE
+    assert r.content == shipped
+    # The path is fixed: a query string asking for another file changes nothing.
+    again = env.client.get(ICON, params={"path": "../../etc/passwd", "file": "plugin.yaml"})
+    assert again.status_code == 200 and again.content == shipped
+
+
+def test_icon_json_carries_the_same_bytes_as_a_data_url(env):
+    r = env.client.get(ICON + ".json")
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "application/json"
+    assert r.headers["cache-control"] == ICON_CACHE
+    body = r.json()
+    assert body["media_type"] == "image/png"
+    assert body["src"].startswith(DATA_URL)
+    assert base64.b64decode(body["src"][len(DATA_URL):]) == (PLUGIN_DIR / "icon.png").read_bytes()
+
+
+def test_icon_needs_neither_kanban_nor_epoch(env, monkeypatch):
+    """The mark answers on a cold start: it loads no plugin module and asks no Kanban module."""
+    def unplugged(*_):
+        raise AssertionError("the icon route reached the plugin or Kanban")
+
+    monkeypatch.setattr(env.api, "_plugin", unplugged)
+    monkeypatch.setattr(env.api, "_kanban_modules", unplugged)
+    for path in (ICON, ICON + ".json"):
+        assert env.client.get(path).status_code == 200
+
+
+def test_missing_icon_is_a_404_that_names_the_file(env, monkeypatch):
+    monkeypatch.setattr(env.api, "ICON_FILE", env.api.PLUGIN_DIR / "no-such-icon.png")
+    for path in (ICON, ICON + ".json"):
+        r = env.client.get(path)
+        assert r.status_code == 404
+        assert "icon.png" in r.json()["detail"]

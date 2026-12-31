@@ -5,15 +5,18 @@ GET /forecast?board=&task_id=   Monte Carlo for one card's hint, with the histog
 GET /history                    estimate vs actual for runs this plugin recorded in its ledger
 GET /badges                     P50/P90 per task id, read from the estimates this plugin posted
 GET /rollup?board=&workers=     a board's open, hinted cards through 1..8 parallel workers
+GET /icon                       the plugin's own icon.png, as image/png
+GET /icon.json                  the same image as a data URL, for a REST door that carries JSON only
 
 The Desktop reads active boards through Hermes' internal Kanban modules using SQLite in
 read-only mode. A forecast runs against a throwaway EPOCH_DATA_DIR. /history, /badges and
 the ledger reads behind /rollup (calibration, reference class) only read the ledger and run
-bindings.
+bindings. /icon and /icon.json read one fixed file beside this module and nothing else.
 """
 
 from __future__ import annotations
 
+import base64
 import bisect
 import heapq
 import importlib.util
@@ -32,10 +35,14 @@ from operator import mul
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
+from fastapi.responses import JSONResponse
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 PLUGIN_ID = "epoch"
+# The plugin's artwork: a fixed path beside this module, so no request value ever reaches disk.
+ICON_FILE = PLUGIN_DIR / "icon.png"
+ICON_HEADERS = {"Cache-Control": "private, max-age=3600"}  # behind the gateway's auth; changes only with a plugin update
 SEED = 42
 DEFAULT_BOARD = "default"
 CLOSED_STATUSES = {"done", "archived", "cancelled", "canceled"}
@@ -788,3 +795,29 @@ def rollup(board: str = DEFAULT_BOARD, workers: int = 1, statuses: Optional[str]
 def badges():
     mod = _plugin()
     return {"tasks": read_badges(mod._epoch_data_dir(_settings(mod)) / mod.BINDINGS_FILE)}
+
+
+def _icon_bytes() -> bytes:
+    """The shipped icon.png, or a 404 naming the file when it is gone."""
+    try:
+        return ICON_FILE.read_bytes()
+    except OSError:
+        raise HTTPException(status_code=404, detail="icon.png is missing from the plugin")
+
+
+@router.get("/icon")
+def icon() -> Response:
+    """The plugin's artwork as PNG. Needs neither Kanban nor Epoch, so it answers on a cold start."""
+    return Response(_icon_bytes(), media_type="image/png", headers=ICON_HEADERS)
+
+
+@router.get("/icon.json")
+def icon_data_url() -> JSONResponse:
+    """The same image as a data URL.
+
+    Desktop's ``ctx.rest`` carries JSON only: its bridge presents the gateway's credentials as
+    headers, which a bare ``<img src>`` cannot send, and parses every reply as JSON. The page
+    loads its brand mark through here, so one file serves both doors.
+    """
+    data = base64.b64encode(_icon_bytes()).decode("ascii")
+    return JSONResponse({"src": f"data:image/png;base64,{data}", "media_type": "image/png"}, headers=ICON_HEADERS)

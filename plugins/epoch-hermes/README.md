@@ -87,8 +87,9 @@ Events contain only refresh signals or bounded view/card ids; they carry no task
 Check that Epoch is on in Desktop Capabilities -> Plugins; enabling the pane is the one step a person does, then the agent can open it with `epoch_show`.
 `/epoch status` repeats this guidance without claiming a Desktop listener is connected; older Hermes builds without the event bridge keep the estimation tools working.
 
-Hermes Desktop gets an **Epoch** page (sidebar: Epoch). The header names the page; a **Card | Queue Rollup**
-switch, the picker and Refresh sit on the right. Pick an open Kanban card with an `epoch: o/m/p` hint and the page reads:
+Hermes Desktop gets an **Epoch** page (sidebar: Epoch). The header carries the plugin's own `icon.png` beside
+the **Epoch** wordmark; a **Card | Queue Rollup** switch, the picker and Refresh sit on the right. Pick an open
+Kanban card with an `epoch: o/m/p` hint and the page reads:
 
 - **The forecast.** "Likely done in 2.5 days. 9 in 10 runs finish within 3.9 days." Beside it, the
   **spread ribbon** draws that sentence: each tick is 2% of the simulated runs, and the band is cut at
@@ -106,8 +107,9 @@ switch, the picker and Refresh sit on the right. Pick an open Kanban card with a
   `role="slider"` with its value, minimum and maximum exposed, and a keyboard step is always a whole number
   in the display unit, so what a screen reader reads is what the readout shows.
 - **Percentile tiles with a comparison.** P50 shows how far the live estimate has moved from the one
-  posted on claim; P90 shows how many recorded runs finished within their own P90. With neither, a tile
-  says how to read its percentile.
+  posted on claim; P90 shows how many recorded runs finished within their own P90, counted over the
+  whole ledger, so the tile and the diagnosis under the chart always count the same runs. With
+  neither, a tile says how to read its percentile.
 - **The chart**, in the height that is left: a histogram, a "chance done by" curve or 50 equally likely
   outcomes, all carrying the NOW marker and the deadline cursor. Chart settings (colour, bar style, markers,
   shading, units) open from the button on the chart and stay with you.
@@ -198,8 +200,10 @@ plugin, ledger and Epoch CLI stay on the Hermes host.
   to read multiple boards through read-only SQLite, including on a cold start before tool discovery;
   the queue rollup and the run start times behind the NOW line go through the same read-only
   connections (SQLite itself rejects a write through them), and the calibration and reference-class
-  reads only read the ledger. `hermes plugins validate` passes with 0 errors and 1 documented
-  Catalog Rule 9 warning.
+  reads only read the ledger. The page's brand mark is the plugin's own `icon.png`, served read-only
+  (`GET /icon`, and `GET /icon.json` as a data URL, because Desktop's `ctx.rest` carries JSON only);
+  those two routes read that one file and nothing else. `hermes plugins validate` passes with 0 errors
+  and 1 documented Catalog Rule 9 warning.
 
 ## Demo
 

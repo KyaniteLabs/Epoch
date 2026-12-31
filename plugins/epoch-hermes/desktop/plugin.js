@@ -65,7 +65,9 @@ ${FONT_CSS}
 .ep *{box-sizing:border-box}
 .ep-head{flex:none;display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;justify-content:space-between;padding:12px 24px;border-bottom:1px solid var(--ui-stroke-tertiary)}
 .ep-brand{display:flex;align-items:center;gap:10px;min-width:0}
-.ep-mark{display:inline-flex;color:var(--ep-hue)}
+.ep-mark{flex:none;display:block;object-fit:cover}
+.ep-brand .ep-mark{width:28px;height:28px;border-radius:6px}
+span.ep-mark{background:color-mix(in srgb,var(--ui-text-primary) 6%,transparent)}
 .ep-word{font:700 17px/1 var(--ep-display);letter-spacing:.16em;text-transform:uppercase}
 .ep-desc{font:400 12px/1.4 var(--ep-mono);color:var(--ui-text-secondary);margin-left:2px;padding-left:12px;border-left:1px solid var(--ui-stroke-tertiary);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
@@ -143,7 +145,7 @@ ${FONT_CSS}
 .ep code,.ep-alert code{font-family:var(--ep-mono);font-size:.92em;padding:1px 5px;border-radius:4px;border:1px solid var(--ui-stroke-tertiary)}
 .ep-empty{justify-self:center;align-self:center;width:min(100%,720px);display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;padding:34px 28px;color:var(--ui-text-secondary);
   border:1px dashed var(--ui-stroke-secondary);border-radius:12px;background:var(--ui-bg-card)}
-.ep-empty .ep-mark{color:var(--ep-hue);margin-bottom:4px}
+.ep-empty .ep-mark{width:48px;height:48px;border-radius:10px;margin-bottom:4px}
 .ep-empty b{color:var(--ui-text-primary);font-size:15px}
 .ep-empty .ep-word{font-size:12px;letter-spacing:.22em;color:var(--ui-text-secondary)}
 .ep-hintcode{font:600 18px/1 var(--ep-mono);letter-spacing:.04em;padding:10px 14px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;
@@ -209,7 +211,8 @@ ${FONT_CSS}
 .ep-hintpanel h2{font-size:19px;line-height:1.3;margin:8px 0 6px;font-weight:600;letter-spacing:-.01em}
 .ep-reflead{margin:14px 0 0;font-size:13px;color:var(--ui-text-secondary)}
 .ep-reflead b{color:var(--ui-text-primary)}
-.ep-workers{flex:0 1 auto;width:auto;min-width:0}
+.ep-board,.ep-workers{flex:0 1 auto;width:auto;min-width:0}
+.ep-board{max-width:240px}
 .ep-meta .ep-chip{vertical-align:middle;margin-left:4px;position:relative;top:-1px}
 @container (max-width:860px){.ep-hero,.ep-duo{grid-template-columns:minmax(0,1fr)}.ep-body{grid-template-rows:auto auto minmax(240px,1fr) minmax(150px,29%)}.ep-desc{display:none}}
 @container (max-width:640px){.ep-body{padding:14px 16px}.ep-head{padding:10px 16px}.ep-q{grid-template-columns:repeat(2,minmax(0,1fr))}.ep-q div:nth-child(2n){border-right:0}
@@ -334,32 +337,64 @@ function claimNote(days, postedHours, s) {
 
 // What a percentile tile says under its number: a comparison where there is one to make (the estimate
 // posted on claim, or how recorded runs actually went), and otherwise how to read the percentile.
-function tileNote(k, Q, posted, hist, s) {
+// The recorded-run comparisons count every matched run in the ledger, the counts the calibration
+// diagnosis prints on the same page; the rows shown stand in only when no diagnosis came with them.
+function tileNote(k, Q, posted, hist, s, calibration) {
   if (k === 'p50' && posted?.p50_hours > 0) return claimNote(Q.p50, posted.p50_hours, s)
   const runs = k === 'p50' || k === 'p90'
     ? (hist || []).filter(c => c && Number.isFinite(c.actual_days) && c.actual_days > 0
       && Number.isFinite(c[k + '_days']) && c[k + '_days'] > 0)
     : []
-  if (k === 'p90' && runs.length >= 3) {
-    const within = runs.filter(c => c.actual_days <= c.p90_days).length
-    return { tone: within / runs.length >= 0.8 ? '' : 'up', text: `${within} of ${runs.length} recorded runs finished within their P90` }
+  if (k === 'p90') {
+    const within = calibration ? calibration.p90_hit_count : runs.filter(c => c.actual_days <= c.p90_days).length
+    const total = calibration ? calibration.p90_valid_count : runs.length
+    if (total >= 3) return { tone: within / total >= 0.8 ? '' : 'up', text: `${within} of ${total} recorded runs finished within their P90` }
   }
-  if (k === 'p50' && runs.length >= 3) {
+  if (k === 'p50' && (calibration ? calibration.matched_count : runs.length) >= 3) {
+    // The diagnosis prints the ledger's ratio at two decimals; the tile prints the same digits.
     const ratios = runs.map(c => c.actual_days / c.p50_days).sort((a, b) => a - b)
-    const median = (ratios[Math.floor((ratios.length - 1) / 2)] + ratios[Math.floor(ratios.length / 2)]) / 2
-    return { tone: Math.abs(median - 1) < 0.1 ? '' : median > 1 ? 'up' : 'down', text: `Recorded runs took a median ${median.toFixed(1)}× their P50` }
+    const median = calibration ? calibration.median_ratio
+      : (ratios[Math.floor((ratios.length - 1) / 2)] + ratios[Math.floor(ratios.length / 2)]) / 2
+    return { tone: Math.abs(median - 1) < 0.1 ? '' : median > 1 ? 'up' : 'down',
+      text: `Recorded runs took a median ${Number(median).toFixed(calibration ? 2 : 1)}× their P50` }
   }
   if (k === 'p90' && posted?.p90_hours > 0) return claimNote(Q.p90, posted.p90_hours, s)
   return { tone: '', text: { p10: '1 run in 10 finishes sooner', p50: '1 run in 2 finishes sooner', p80: '4 runs in 5 finish by here',
     p90: '9 runs in 10 finish by here', p95: '19 runs in 20 finish by here' }[k] }
 }
 
-// ---------------------------------------------------------------------------- marks
+// ---------------------------------------------------------------------------- brand mark
 
-function Mark({ size = 22 }) {
-  return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.9,
-    strokeLinejoin: 'round', strokeLinecap: 'round', 'aria-hidden': true },
-  h('path', { d: 'M6 3h12M6 21h12M7.5 3.5h9L12 12zM12 12l4.5 8.5h-9z' }))
+// The mark is the plugin's own icon.png, served by the backend. Desktop's ctx.rest carries JSON
+// only (its bridge presents the gateway's credentials as headers, which a bare <img src> cannot
+// send, and parses every reply as JSON), so the image arrives as a data URL. One request a
+// session; a failed one is asked again on the next mount.
+const ICON_ROUTE = '/icon.json'
+let iconSrc // the data URL once it has arrived
+let iconRequest // the request in flight
+function iconFor(ctx) {
+  if (iconSrc) return Promise.resolve(iconSrc)
+  iconRequest ||= ctx.rest(ICON_ROUTE)
+    .then(r => (typeof r?.src === 'string' && r.src.startsWith('data:image/png;base64,') ? r.src : null), () => null)
+    .then(src => { iconRequest = null; if (src) iconSrc = src; return src })
+  return iconRequest
+}
+
+// alt="": the wordmark beside it already names the plugin. Until the image lands its slot keeps
+// the size, so nothing jumps; a page that could not get it, or whose copy will not decode,
+// shows the wordmark alone.
+function Mark({ ctx }) {
+  const [src, setSrc] = useState(iconSrc) // undefined until the request answers, null when it failed
+  useEffect(() => {
+    if (iconSrc) return undefined
+    let live = true
+    iconFor(ctx).then(s => { if (live) setSrc(s) })
+    return () => { live = false }
+  }, [ctx])
+  if (typeof src === 'string') {
+    return h('img', { className: 'ep-mark', src, alt: '', onError: () => { iconSrc = undefined; setSrc(null) } })
+  }
+  return src === null ? null : h('span', { className: 'ep-mark', 'aria-hidden': true })
 }
 
 function Sliders() {
@@ -709,11 +744,12 @@ function Settings({ s, f, title, badge = true }) {
     h('fieldset', null, h('legend', null, 'Markers'), h(Opts, { s, k: 'marks', multi: true, values: MARKS.map(m => [m, m.toUpperCase()]) })),
     h('fieldset', null, h('legend', null, 'Shade the likely range'), h(Opts, { s, k: 'band', values: [['on', 'P50 to P90'], ['off', 'Off']] })),
     h('fieldset', null, h('legend', null, 'Units'), h(Opts, { s, k: 'unit', values: [['days', 'Days'], ['hours', 'Hours']] })),
-    // The Kanban badge previews one card's estimate; a queue has no card to decorate.
+    // The Kanban badge previews one card's estimate; a queue has no card to decorate. The card's
+    // badge is text on its own: the host paints a plugin's label and tone, nothing else.
     badge && Q && Q.p50 != null ? h('fieldset', null, h('legend', null, 'On the Kanban card'),
       h('div', { className: 'ep-kcard' },
         h('p', { title }, title),
-        h('span', { className: 'ep-badge' }, h(Mark, { size: 11 }), `P50 ${fmt(Q.p50, s)}${us} · P90 ${fmt(Q.p90, s)}${us}`),
+        h('span', { className: 'ep-badge' }, `P50 ${fmt(Q.p50, s)}${us} · P90 ${fmt(Q.p90, s)}${us}`),
         f.distribution ? h(Spark, { d: f.distribution, Q, band: s.band === 'on' }) : null)) : null)
 }
 
@@ -782,9 +818,9 @@ function History({ items, s, calibration }) {
 
 // ---------------------------------------------------------------------------- states
 
-function Tiles({ Q, s, posted, hist }) {
+function Tiles({ Q, s, posted, hist, calibration }) {
   return h('div', { className: 'ep-q', role: 'list', 'aria-label': 'Percentiles of the simulated runs' }, MARKS.map(k => {
-    const note = Q[k] == null ? { tone: '', text: '' } : tileNote(k, Q, posted, hist, s)
+    const note = Q[k] == null ? { tone: '', text: '' } : tileNote(k, Q, posted, hist, s, calibration)
     return h('div', { key: k, role: 'listitem', className: s.marks.includes(k) ? 'on' : 'off' },
       h('small', null, k.toUpperCase()),
       h('span', { className: 'v' }, h('b', null, Q[k] != null ? fmt(Q[k], s) : '—'), Q[k] != null ? h('i', null, unitOf(s).short) : null),
@@ -1050,7 +1086,7 @@ function Page({ ctx, pane }) {
         onRetry: retry })
     } else if (!r.estimated_cards) {
       one = true
-      main = h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { size: 40 }), h('span', { className: 'ep-word' }, 'Epoch'),
+      main = h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { ctx }), h('span', { className: 'ep-word' }, 'Epoch'),
         h('b', null, r.total_cards ? 'No open cards on this board carry a hint.' : 'This board has no open cards.'),
         h('span', null, r.unhinted_cards ? `${r.unhinted_cards} open ${r.unhinted_cards === 1 ? 'card has' : 'cards have'} no hint` : 'Add a hint to a card to roll the queue up.'),
         h(HintCard, { lead: 'Epoch rolls up open cards that carry a three-point hint. Add one to a card:' }),
@@ -1078,7 +1114,7 @@ function Page({ ctx, pane }) {
     }
   } else if (itemId && !tasks.loading && matches.length !== 1) {
     one = true
-    main = h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { size: 40 }), h('span', { className: 'ep-word' }, 'Epoch'),
+    main = h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { ctx }), h('span', { className: 'ep-word' }, 'Epoch'),
       h('b', null, matches.length ? 'Card id matches multiple boards; choose a card.'
         : tasks.truncated ? 'Requested card is outside the results shown.' : 'Requested card is not open or was not found.'),
       h('span', null, itemId))
@@ -1086,13 +1122,13 @@ function Page({ ctx, pane }) {
     one = true
     main = tasks.degraded
       ? h(ErrorPanel, { title: 'Kanban is not available in this Hermes.', cause: null, fix: fixFor(errors[0] || ''), onRetry: loadTasks })
-      : h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { size: 40 }), h('span', { className: 'ep-word' }, 'Epoch'),
+      : h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { ctx }), h('span', { className: 'ep-word' }, 'Epoch'),
         h('b', null, 'No open Kanban cards.'),
         h(HintCard, { lead: 'Epoch charts open cards that carry a three-point hint. Add one to a card:' }),
         h('button', { type: 'button', className: 'ep-btn', onClick: loadTasks }, 'Check again'))
   } else if (!current) {
     main = tasks.loading ? h(Skeleton, { note: 'Reading the board…' })
-      : h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { size: 40 }), h('span', { className: 'ep-word' }, 'Epoch'),
+      : h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { ctx }), h('span', { className: 'ep-word' }, 'Epoch'),
         h('b', null, 'No card has an estimate hint yet.'),
         h(HintCard, { lead: 'Pick a card above once it carries a hint. Add one to its title or body:' }))
     one = !tasks.loading
@@ -1124,7 +1160,7 @@ function Page({ ctx, pane }) {
           h(BurnLine, { now, cond, s }),
           h('p', { className: 'ep-meta' }, `Monte Carlo over ${hint.optimistic != null ? `the card's hint (${hint.optimistic}/${hint.most_likely}/${hint.pessimistic}h)` : "the card's hint"} · ${Number(f.iterations).toLocaleString('en-US')} runs${f.seed != null ? ` · seed ${f.seed}` : ''} · ${DAY_HOURS}-hour days`)),
         h(Ribbon, { f, s: sx })),
-      h(Tiles, { key: 'q', Q, s: sx, posted: f.posted, hist }),
+      h(Tiles, { key: 'q', Q, s: sx, posted: f.posted, hist, calibration: cal }),
       f.distribution
         ? h(Chart, { key: 'chart', f, s: sx, title: f.title || current.title, now, deadline, onDeadline: setDeadline })
         : h('div', { key: 'old', className: 'ep-empty' }, h('b', null, 'The full spread needs Epoch 0.8.'),
@@ -1135,7 +1171,7 @@ function Page({ ctx, pane }) {
 
   return h('div', { className: 'ep', style },
     h('header', { className: 'ep-head' },
-      h('div', { className: 'ep-brand' }, h('span', { className: 'ep-mark' }, h(Mark, { size: 22 })), h('span', { className: 'ep-word' }, 'Epoch'),
+      h('div', { className: 'ep-brand' }, h(Mark, { ctx }), h('span', { className: 'ep-word' }, 'Epoch'),
         h('span', { className: 'ep-desc' }, 'How long a Kanban card could take')),
       h('div', { className: 'ep-ctl' },
         h('div', { className: 'ep-tabs ep-mode', role: 'group', 'aria-label': 'Mode' },
@@ -1143,7 +1179,7 @@ function Page({ ctx, pane }) {
             h('button', { key: v, type: 'button', 'aria-pressed': roll.mode === v, onClick: () => setRoll({ mode: v }) }, label))),
         queue
           ? [
-            h('select', { key: 'board', className: 'ep-select', 'aria-label': 'Board', value: roll.board, disabled: tasks.loading,
+            h('select', { key: 'board', className: 'ep-select ep-board', 'aria-label': 'Board', value: roll.board, disabled: tasks.loading,
               onChange: e => setRoll({ board: e.target.value }) },
               boardOptions.map(b => h('option', { key: b, value: b }, b))),
             h('select', { key: 'workers', className: 'ep-select ep-workers', 'aria-label': 'Parallel workers', value: String(roll.workers),

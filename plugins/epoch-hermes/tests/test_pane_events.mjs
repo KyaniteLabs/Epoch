@@ -1,6 +1,7 @@
 // Exercise the shipped ESM without installing React or the Desktop SDK.
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
+import { request } from 'node:http'
 import test from 'node:test'
 import vm from 'node:vm'
 
@@ -359,6 +360,102 @@ test('the header carries the Epoch mark, wordmark and descriptor beside the card
   h.unmount(); h.dispose()
 })
 
+const ICON = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=='
+const iconRequests = h => h.requests.filter(r => r.path === '/icon.json')
+// Render the page, run the header mark (its effect asks for the icon), and let that effect run.
+async function askingForTheIcon(h) {
+  h.render()
+  h.child('Mark')
+  h.render()
+  return iconRequests(h)
+}
+
+test('the brand mark is the real icon.png, asked for once a session as a data URL, never a drawn hourglass', async () => {
+  const h = await harness({ badges: false })
+  const source = await readFile(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
+  assert.ok(!source.includes('M6 3h12M6 21h12'), 'the drawn hourglass is gone')
+  h.render()
+  // While it loads, the slot keeps its size and draws nothing.
+  const slot = h.child('Mark')
+  assert.deepEqual(slot.map(n => n.type), ['span'])
+  assert.equal(slot[0].props.className, 'ep-mark')
+  assert.equal(slot[0].props['aria-hidden'], true)
+  h.render()
+  const ask = iconRequests(h)
+  assert.equal(ask.length, 1)
+  assert.deepEqual(h.requests.filter(r => r.path.startsWith('/icon')).map(r => r.path), ['/icon.json'])
+  ask[0].resolve({ src: ICON, media_type: 'image/png' })
+  await tick(); await tick(); h.render()
+  const mark = h.child('Mark')
+  const img = mark.find(n => n.type === 'img')
+  assert.ok(img, 'the mark is an image')
+  assert.equal(img.props.src, ICON)
+  assert.equal(img.props.alt, '') // the wordmark beside it names the plugin
+  assert.equal(img.props.className, 'ep-mark')
+  assert.ok(!mark.some(n => n.type === 'svg'))
+  // Its size is the stylesheet's, by context: 28px in the header, 48px in an empty panel.
+  const css = h.styles[0].textContent
+  assert.match(css, /\.ep-mark\{[^}]*object-fit:cover/)
+  assert.match(css, /\.ep-brand \.ep-mark\{width:28px;height:28px;border-radius:6px\}/)
+  assert.match(css, /\.ep-empty \.ep-mark\{width:48px;height:48px;border-radius:10px/)
+  // A remount shows it at once and asks for nothing.
+  h.remount()
+  assert.equal(h.child('Mark').find(n => n.type === 'img')?.props.src, ICON)
+  assert.equal(iconRequests(h).length, 1)
+  h.unmount(); h.dispose()
+})
+
+test('the empty panel and the header share one request for the mark', async () => {
+  const h = await harness({ badges: false })
+  h.render()
+  h.requests.find(r => r.path === '/tasks').resolve({ tasks: [] })
+  h.requests.find(r => r.path === '/history').resolve({ items: [] })
+  await tick(); await tick(); h.render()
+  const marks = () => h.nodes().filter(n => n.type?.name === 'Mark')
+  assert.equal(marks().length, 2) // the header's and the empty panel's
+  // The harness runs a child on request: the first through child(), the second by hand after it,
+  // so each keeps its own hook slots.
+  const runBoth = () => { const first = h.child('Mark'); return [first, h.walk(marks()[1].type(marks()[1].props))] }
+  assert.deepEqual(runBoth().map(m => m.map(n => n.type)), [['span'], ['span']])
+  h.render()
+  assert.equal(iconRequests(h).length, 1)
+  iconRequests(h)[0].resolve({ src: ICON, media_type: 'image/png' })
+  await tick(); await tick(); h.render()
+  assert.deepEqual(runBoth().map(m => m.find(n => n.type === 'img')?.props.src), [ICON, ICON])
+  assert.equal(iconRequests(h).length, 1)
+  h.unmount(); h.dispose()
+})
+
+test('a mark that cannot be had leaves the wordmark alone, and is asked for again on the next mount', async () => {
+  const h = await harness({ badges: false })
+  const [ask] = await askingForTheIcon(h)
+  ask.reject(new Error('404: Not Found'))
+  await tick(); await tick(); h.render()
+  assert.equal(h.child('Mark'), null) // nothing drawn, so no broken image
+  assert.ok(h.nodes().some(n => n.props?.className === 'ep-word'))
+  h.remount()
+  const asks = await askingForTheIcon(h)
+  assert.equal(asks.length, 2)
+  // An answer that is not a PNG data URL counts as a failure too.
+  asks[1].resolve({ src: 'https://example.invalid/icon.png', media_type: 'image/png' })
+  await tick(); await tick(); h.render()
+  assert.equal(h.child('Mark'), null)
+  h.unmount(); h.dispose()
+})
+
+test('a mark whose image will not decode is dropped rather than shown broken', async () => {
+  const h = await harness({ badges: false })
+  const [ask] = await askingForTheIcon(h)
+  ask.resolve({ src: 'data:image/png;base64,AAAA', media_type: 'image/png' })
+  await tick(); await tick(); h.render()
+  const img = h.child('Mark').find(n => n.type === 'img')
+  assert.ok(img)
+  img.props.onError()
+  h.render()
+  assert.equal(h.child('Mark'), null)
+  h.unmount(); h.dispose()
+})
+
 test('with data the chart row takes the height that is left, so the page fills the pane', async () => {
   const h = await harness({ badges: false })
   // Four rows: the chart takes the height left under the forecast and the tiles; the two cards
@@ -426,6 +523,40 @@ test('P90 history uses only runs with a finite positive P90 estimate', async () 
   assert.equal(tileNotes(h, null, missing)[3][1], '9 runs in 10 finish by here')
   const valid = [1, 2, 3].map(p90_days => ({ p90_days, actual_days: 2 }))
   assert.equal(tileNotes(h, null, [...missing, ...valid])[3][1], '2 of 3 recorded runs finished within their P90')
+  h.unmount(); h.dispose()
+})
+
+test('the P90 and P50 tiles count the runs the diagnosis counts, however many rows are shown', async () => {
+  const h = await harness({ badges: false })
+  await loaded(h)
+  // Five rows shown, every one inside its P90; the ledger holds eight runs, six with a P90, one of them late.
+  const rows = [{ p50_days: 1.5, p90_days: 2.4, actual_days: 2 }, { p50_days: 2, p90_days: 3.1, actual_days: 2.7 },
+    { p50_days: 1.2, p90_days: 2, actual_days: 1.6 }, { p50_days: 0.8, p90_days: 1.5, actual_days: 0.9 },
+    { p50_days: 2.5, p90_days: 4, actual_days: 3.2 }]
+  const ledger = { matched_count: 8, median_ratio: 1.26, p90_valid_count: 6, p90_hit_count: 5,
+    correction_factor: 1.26, direction: 'tight' }
+  const notes = tileNotes(h, null, rows, { calibration: ledger })
+  assert.deepEqual(notes[3], [undefined, '5 of 6 recorded runs finished within their P90'])
+  assert.deepEqual(notes[1], ['up', 'Recorded runs took a median 1.26× their P50'])
+  const diagnosis = h.pure.calibrationLine(ledger).text
+  assert.match(diagnosis, /took 1\.26× your likely estimate \(5\/6 inside P90\)/)
+  // A late share of the ledger tints the tile, as the rows did.
+  assert.equal(tileNotes(h, null, rows, { calibration: { ...ledger, p90_hit_count: 4 } })[3][0], 'up')
+  // Below the gate the diagnosis abstains, and so do the tiles: the rows shown do not stand in for it.
+  const collecting = { matched_count: 2, median_ratio: 1.4, p90_valid_count: 2, p90_hit_count: 1,
+    correction_factor: 1, direction: 'collecting' }
+  assert.deepEqual(tileNotes(h, null, rows, { calibration: collecting }).map(n => n[1]),
+    ['1 run in 10 finishes sooner', '1 run in 2 finishes sooner', '4 runs in 5 finish by here',
+      '9 runs in 10 finish by here', '19 runs in 20 finish by here'])
+  // Without a diagnosis (an older backend) the rows shown still answer.
+  assert.ok(tileNotes(h, null, rows)[3][1].startsWith('5 of 5 recorded runs'))
+  // And the page hands the tiles the same diagnosis it prints under the chart.
+  await reload(h, { history: rows, calibration: ledger })
+  const tiles = h.nodes().find(n => n.type?.name === 'Tiles')
+  assert.equal(tiles.props.calibration, ledger)
+  assert.equal(tiles.props.hist, rows)
+  assert.equal(h.nodes().find(n => n.type?.name === 'History').props.calibration, ledger)
+  assert.match(textOf(h, h.child('History').find(n => n.props?.className === 'ep-calnote up')), /\(5\/6 inside P90\)/)
   h.unmount(); h.dispose()
 })
 
@@ -877,7 +1008,12 @@ test('Queue Rollup reads a board, follows the worker count, and a driver opens i
   await answer(h, { ...ROLLUP, workers: 4, p50: 1.3, p90: 2.2 })
   assert.ok(headline(h).includes('2 hinted cards finish in 1.3 days (P50) · 2.2 days (P90) with 4 workers.'))
   assert.equal(workers(h).props.value, '4')
-  h.nodes().find(n => n.type === 'select' && n.props['aria-label'] === 'Board').props.onChange({ target: { value: 'ops' } }); h.render()
+  // The board picker keeps its own width beside the worker count; the card picker stays wide for titles.
+  const board = h.nodes().find(n => n.type === 'select' && n.props['aria-label'] === 'Board')
+  assert.equal(board.props.className, 'ep-select ep-board')
+  assert.match(h.styles[0].textContent, /\.ep-board\{max-width:240px\}/)
+  assert.match(h.styles[0].textContent, /\.ep-select\{[^}]*max-width:440px/)
+  board.props.onChange({ target: { value: 'ops' } }); h.render()
   assert.equal(rollups(h).at(-1).path, '/rollup?board=ops&workers=4')
   const saved = h.saved.get('rollup') // the choice persists
   assert.deepEqual([saved.mode, saved.board, saved.workers], ['queue', 'ops', 4])
@@ -1066,4 +1202,41 @@ test('the calibration diagnosis reads plainly at 0, 2 and 8 runs, with or withou
   await reload(h) // no summary from an older backend: nothing is invented
   assert.equal(h.child('History').some(n => n.props?.className === 'ep-calnote'), false)
   h.unmount(); h.dispose()
+})
+
+test('the preview server serves its allowlist, GET only, and the icon as image/png', async () => {
+  const { serve } = await import('../scripts/desktop-preview/render.mjs')
+  const server = await serve()
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    const icon = await fetch(`${base}/icon.png`)
+    assert.equal(icon.status, 200)
+    assert.match(icon.headers.get('content-type'), /^image\/png/)
+    assert.deepEqual(Buffer.from(await icon.arrayBuffer()), await readFile(new URL('../icon.png', import.meta.url)))
+    for (const path of ['/desktop/plugin.js', '/scripts/desktop-preview/index.html', '/scripts/desktop-preview/main.mjs',
+      '/scripts/desktop-preview/sample.mjs', '/scripts/desktop-preview/sdk.mjs']) {
+      const r = await fetch(base + path)
+      assert.equal(r.status, 200, path)
+      assert.ok(r.headers.get('content-type'), path)
+    }
+    // Not on the list: the backend, the manifest, a directory, a look-alike name, a normalized climb.
+    for (const path of ['/dashboard/plugin_api.py', '/plugin.yaml', '/icon.png/', '/icon', '/icon.pngx', '/icon.png/../../plugin.yaml']) {
+      assert.equal((await fetch(base + path)).status, 404, path)
+    }
+    // A write is not served, even to an allowed path.
+    assert.equal((await fetch(`${base}/icon.png`, { method: 'POST', body: 'x' })).status, 404)
+    // A raw dot-segment path, which fetch would have normalized away, is refused before it reaches disk.
+    const raw = await new Promise((ok, fail) => {
+      const req = request({ host: '127.0.0.1', port: server.address().port, path: '/icon.png/..%2f..%2fplugin.yaml' }, res => {
+        res.resume()
+        res.on('end', () => ok(res.statusCode))
+      })
+      req.on('error', fail)
+      req.end()
+    })
+    assert.equal(raw, 404)
+  } finally {
+    server.closeAllConnections()
+    await new Promise(ok => server.close(ok))
+  }
 })

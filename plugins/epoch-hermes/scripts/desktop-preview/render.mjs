@@ -6,12 +6,14 @@
 //   node plugins/epoch-hermes/scripts/desktop-preview/render.mjs --no-shots # checks only
 //
 // CHROME=/path/to/chrome overrides the browser. Needs the network once for React from esm.sh.
+// The file server (`serve`) is also imported by tests/test_pane_events.mjs, so `main` runs only
+// when this file is the entry point.
 import { spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const PLUGIN = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
@@ -31,6 +33,8 @@ const EVERY = m => [
   ['no horizontal overflow', m.overflowX === false],
   ['both bundled faces loaded', m.fonts.includes('Epoch Display 700') && m.fonts.includes('Epoch Mono 400')],
   ['not blank', m.ink > 120 && m.nodes > 25],
+  // 28px in the header, 48px in an empty panel, and 0 for any mark that is not a decoded image.
+  ['every brand mark is the decoded icon.png at its size', m.marks?.length >= 1 && m.marks.every((w, i) => w === (i === 0 ? 28 : 48))],
 ]
 // The marks the decision engine draws must all clear the 3:1 non-text threshold, on every theme.
 const DECISION = [
@@ -47,19 +51,21 @@ const CHECKS = {
     ['tile row height', m.tilesBox >= 70 && m.tilesBox <= 130],
     ['the running card shows its NOW line and what is left', m.nowMarker === true && /^NOW ?Running 1\.6d so far · likely [\d.]+d left/.test(m.burnLine || '')],
     ['the deadline readout names both chances', /By 3\.0d: \d+% chance done/.test(m.pillText || '') && /\d+% overrun risk/.test(m.pillText || '')],
-    ['the calibration diagnosis heads Estimate vs actual', /^Past 8 runs took 1\.26× your likely estimate \(5\/6 inside P90\) — Queue Rollup applies a 1\.26× correction$/.test(m.calibration || '')]],
+    ['the calibration diagnosis heads Estimate vs actual', /^Past 8 runs took 1\.26× your likely estimate \(5\/6 inside P90\) — Queue Rollup applies a 1\.26× correction$/.test(m.calibration || '')],
+    ['the P90 tile counts the same runs as the diagnosis', m.tileNotes?.[3] === '5 of 6 recorded runs finished within their P90']],
   rollup: m => [...EVERY(m), ...DECISION, ['no dead space under the last row', m.voidBelow <= 8], ['the chart takes the leftover height', m.chartBox && m.chartBox[1] >= 240],
     ['the mode switch sits in the header, on Queue Rollup', m.modeSwitch?.join('|') === 'Card:false|Queue Rollup:true'],
     ['a board and a worker count replace the card picker', m.cardPicker === false && m.workers === '2'],
+    ['the board picker keeps to its own width', m.board != null && m.board[0] > 0 && m.board[0] <= 240],
     ['the headline counts the hinted cards and the workers', /^6 hinted cards finish in 6\.0 days \(P50\) · 8\.5 days \(P90\) with 2 workers\.$/.test(m.headline || '')],
     ['unhinted cards are counted, not simulated', m.warnChip === '2 cards have no hint · not counted'],
     ['six ranked schedule-risk drivers, widest card first', m.drivers === 6 && m.driverPcts?.[0] === '89%' && m.driverContrast >= 3],
     ['driver bars meet 3:1 contrast', m.driverContrast >= 3],
     ['no card-mode chips in the header', m.burnLine === null],
     ['the deadline readout answers for the queue', /By 7\.0d: \d+% chance done/.test(m.pillText || '')]],
-  empty: m => [...EVERY(m), ['branded empty panel with the hint', m.emptyTitle === 'No open Kanban cards.' && m.hintShown],
+  empty: m => [...EVERY(m), ['branded empty panel with the hint and the artwork', m.emptyTitle === 'No open Kanban cards.' && m.hintShown && m.marks?.length === 2],
     ['no chart settings without a chart', m.settingsToggle === false && m.settingsOpen === false]],
-  nohint: m => [...EVERY(m), ['says no card has a hint yet', m.emptyTitle === 'No card has an estimate hint yet.' && m.hintShown],
+  nohint: m => [...EVERY(m), ['says no card has a hint yet, under the artwork', m.emptyTitle === 'No card has an estimate hint yet.' && m.hintShown && m.marks?.length === 2],
     ['no chart settings without a chart', m.settingsToggle === false]],
   unhinted: m => [...EVERY(m), ['no dead end: a reference-class chip and a Copy button', m.panelTitle === 'This card has no estimate hint yet.' && m.chip === 'epoch: 5/10/20h' && m.copyButton === 'Copy'],
     ['no chart settings without a chart', m.settingsToggle === false]],
@@ -69,12 +75,14 @@ const CHECKS = {
   settings: m => [...EVERY(m), ['the popover opens from the chart', m.settingsOpen === true], ['the popover shows all of its sections', m.popScroll <= 1]],
 }
 
-const MIME = { '.html': 'text/html; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.js': 'text/javascript; charset=utf-8' }
+const MIME = { '.html': 'text/html; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.png': 'image/png' }
 const PREVIEW = '/scripts/desktop-preview'
+// GET only, and only these: the harness page, the shipped plugin.js, and the artwork sample.mjs
+// hands to the page as the backend does.
 const ASSETS = new Set([
-  `${PREVIEW}/index.html`, `${PREVIEW}/main.mjs`, `${PREVIEW}/sample.mjs`, `${PREVIEW}/sdk.mjs`, '/desktop/plugin.js',
+  `${PREVIEW}/index.html`, `${PREVIEW}/main.mjs`, `${PREVIEW}/sample.mjs`, `${PREVIEW}/sdk.mjs`, '/desktop/plugin.js', '/icon.png',
 ])
-function serve() {
+export function serve() {
   const server = createServer(async (req, res) => {
     const path = req.url?.split('?', 1)[0]
     if (req.method !== 'GET' || !ASSETS.has(path)) {
@@ -165,4 +173,6 @@ const main = async () => {
   process.exit(failed ? 1 : 0)
 }
 
-main().catch(error => { console.error(error); process.exit(2) })
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch(error => { console.error(error); process.exit(2) })
+}

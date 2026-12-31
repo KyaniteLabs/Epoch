@@ -200,6 +200,11 @@ async function measure() {
     warnChip: text('.ep-chip--warn'),
     drivers: document.querySelectorAll('.ep-driver').length,
     driverPcts: [...document.querySelectorAll('.ep-driver-pct')].map(el => el.textContent),
+    // Every brand mark, as the width at which it rendered when it is a decoded image; 0 otherwise.
+    marks: [...document.querySelectorAll('.ep-mark')].map(el =>
+      el.tagName === 'IMG' && el.complete && el.naturalWidth > 0 ? Math.round(rect(el).width) : 0),
+    board: (el => el ? [Math.round(rect(el).width), Math.round(rect(el).height)] : null)(document.querySelector('select[aria-label="Board"]')),
+    tileNotes: [...document.querySelectorAll('.ep-q em')].map(el => el.textContent),
     chip: document.querySelector('.ep-hintpanel code')?.textContent ?? null,
     copyButton: document.querySelector('.ep-hintpanel button')?.textContent ?? null,
     panelTitle: document.querySelector('.ep-hintpanel h2')?.textContent ?? null,

@@ -22,12 +22,12 @@ Epoch tells a person how long a Kanban card will probably take, and how long it 
 
 ## 4. Material reference
 
-- The brass hourglass with turquoise sand: `branding/epoch-512.png`.
+- The brass hourglass with turquoise sand: the plugin's own `icon.png` (the same bytes as `branding/epoch-512.png`).
 - The Kyanite eyebrow rule (a short accent bar over a tracked, uppercase mono label) names the card above the headline.
 
 ## 5. Family icon law and form
 
-The ribbon is a data view, not the icon, so it does not replace the hourglass mark. The mark sits in the header, in the empty panel and on the Kanban badge, at 11 to 40 px.
+The ribbon is a data view, not the icon, so it does not replace the hourglass mark. The mark is the shipped `icon.png` itself, served by the backend (`GET /icon.json`, a data URL, because Desktop's `ctx.rest` carries JSON only) and asked for once a session: 28 px in the header, 48 px in the empty panel, never a drawing of itself. It is not on the Kanban badge: the host paints a plugin's badge as text and a tone, so the settings preview shows the badge as the card will. Until the image lands its slot keeps the size, and a page that cannot get it shows the wordmark alone, never a broken image.
 
 How to read the ribbon: each tick is 2% of the runs. The light band from P10 to P50 holds 4 runs in 10, the strong band from P50 to P90 another 4, and the red sliver from P90 to P95 1 run in 20. The faint tails are the rest. Hovering a zone states its range and its share.
 
@@ -93,7 +93,7 @@ Measured the same way as above, against the card tint and whatever sits under ea
 
 The cursor is also a keyboard slider: `role="slider"`, `tabIndex="0"`, `aria-label`, `aria-valuemin`, `aria-valuemax`, `aria-valuenow` and `aria-valuetext`. Its step is chosen in the display unit (a tenth of a day on a card, an hour on a two-day card shown in hours) so the value a key lands on is exactly the value the readout prints; a screen reader never hears one number over another.
 
-**Rejected:** a clock or countdown for elapsed time (a dial hides the spread); shading the whole on-time side of the chart as well as the overrun side (two heavy tints fought the bars); a second header row for the rollup's board and worker controls (crowded the header; they replace the card picker instead); a two-line driver row (six rows pushed the page past 900 px, so the last row of the page is now bounded and a long list scrolls inside its card).
+**Rejected:** a clock or countdown for elapsed time (a dial hides the spread); shading the whole on-time side of the chart as well as the overrun side (two heavy tints fought the bars); a second header row for the rollup's board and worker controls (crowded the header; they replace the card picker instead); a two-line driver row (six rows pushed the page past 900 px, so the last row of the page is now bounded and a long list scrolls inside its card); a board picker that stretches like the card picker (a short slug in a 440 px field unbalanced the rollup header, so it keeps its own width, capped at 240 px); tile comparisons counted over only the rows shown (the P90 tile read "5 of 5" beside a diagnosis that read "5/6 inside P90", so both now count the ledger's runs).
 
 **Layout consequence.** The page grid's last row is bounded (`minmax(150px, 29%)`) so that the chart keeps its height and a long driver or history list scrolls inside its card rather than the page. The NOW line is set tight (12.5 px mono, 1.35 line height) so it costs the chart nothing; with data the chart still measures 264 px on a 1440×900 pane, and 250 px in Queue Rollup.
 

@@ -82,8 +82,22 @@ export function delay(state, path) {
   return 60
 }
 
+// The one answer built from a file: the real icon.png, read the way dashboard/plugin_api.py reads
+// it (the same bytes, handed to the page as a data URL), so the preview shows the shipped artwork.
+async function icon() {
+  const blob = await fetch('/icon.png').then(r => r.blob())
+  const src = await new Promise((ok, fail) => {
+    const reader = new FileReader()
+    reader.onload = () => ok(reader.result)
+    reader.onerror = () => fail(reader.error)
+    reader.readAsDataURL(blob)
+  })
+  return { src, media_type: 'image/png' }
+}
+
 export function answer(state, path, resolve, reject) {
   const [route, query] = path.split('?')
+  if (route === '/icon.json') return icon().then(resolve, reject)
   if (route === '/tasks') {
     const common = { boards: ['default', 'ops'], errors: [], iterations: 5000 }
     if (state === 'empty') return resolve({ ...common, tasks: [] })
