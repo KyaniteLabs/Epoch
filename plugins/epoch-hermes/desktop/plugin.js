@@ -872,7 +872,10 @@ function HintCard({ lead }) {
     h('dl', { key: 'k', className: 'ep-hintkey' },
       [['2h', 'optimistic'], ['4h', 'most likely'], ['10h', 'pessimistic']].map(([v, label]) =>
         h('div', { key: v }, h('dt', null, v), h('dd', { style: { margin: 0 } }, label)))),
-    h('span', { key: 't', className: 'ep-empty-lead' }, 'Put it in a card\'s title or body. Minutes, days and weeks work too: ', h('code', null, 'epoch: 30m/2h/1d'), '.')
+    // One unit for all three numbers: the parser reads a bare triple followed by a single unit, so a
+    // per-number mix (30m/2h/1d) is refused. 30/120/480m is that same 0.5h/2h/8h spread.
+    h('span', { key: 't', className: 'ep-empty-lead' }, 'Put it in a card\'s title or body. Minutes, days and weeks work too, with one unit for all three: ',
+      h('code', null, 'epoch: 30/120/480m'), ' or ', h('code', null, 'epoch: 1/2/3d'), '.')
   ]
 }
 
@@ -1069,7 +1072,12 @@ function Page({ ctx, pane }) {
   const errors = tasks.errors || []
   const boardOptions = [...new Set([...(tasks.boards || []), roll.board])]
 
-  let main, one = false
+  // A board that could not be read. The alerts sit above the cards while another board answered, and
+  // are the whole page when none did: a board that did not answer is not an empty one.
+  const boardAlerts = errors.length && !tasks.degraded && !tasks.fault
+    ? errors.map((e, i) => h(ErrorPanel, { key: 'e' + i, title: 'A board could not be read.', cause: e, fix: fixFor(e), onRetry: loadTasks }))
+    : null
+  let main, one = false, alertsInBody = false
   if (tasks.fault) {
     one = true
     main = h(ErrorPanel, { title: 'Could not reach the Epoch backend.', cause: tasks.fault,
@@ -1120,12 +1128,15 @@ function Page({ ctx, pane }) {
       h('span', null, itemId))
   } else if (!tasks.loading && !list.length) {
     one = true
-    main = tasks.degraded
-      ? h(ErrorPanel, { title: 'Kanban is not available in this Hermes.', cause: null, fix: fixFor(errors[0] || ''), onRetry: loadTasks })
-      : h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { ctx }), h('span', { className: 'ep-word' }, 'Epoch'),
-        h('b', null, 'No open Kanban cards.'),
-        h(HintCard, { lead: 'Epoch charts open cards that carry a three-point hint. Add one to a card:' }),
-        h('button', { type: 'button', className: 'ep-btn', onClick: loadTasks }, 'Check again'))
+    alertsInBody = !!boardAlerts
+    main = boardAlerts
+      ? boardAlerts
+      : tasks.degraded
+        ? h(ErrorPanel, { title: 'Kanban is not available in this Hermes.', cause: null, fix: fixFor(errors[0] || ''), onRetry: loadTasks })
+        : h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { ctx }), h('span', { className: 'ep-word' }, 'Epoch'),
+          h('b', null, 'No open Kanban cards.'),
+          h(HintCard, { lead: 'Epoch charts open cards that carry a three-point hint. Add one to a card:' }),
+          h('button', { type: 'button', className: 'ep-btn', onClick: loadTasks }, 'Check again'))
   } else if (!current) {
     main = tasks.loading ? h(Skeleton, { note: 'Reading the board…' })
       : h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { ctx }), h('span', { className: 'ep-word' }, 'Epoch'),
@@ -1139,7 +1150,12 @@ function Page({ ctx, pane }) {
     const hinted = f.hint || current.hint
     if (f.errors?.length) {
       main = h(ErrorPanel, { title: 'Could not read the Kanban card.', cause: f.errors.join(' · '), fix: fixFor(f.errors[0]), onRetry: retry })
-    } else if (!hinted && !f.hint_error) {
+    } else if (!hinted && f.hint_error) {
+      // The card carries a hint the parser refused. Name it and the shape it needs: it is not a
+      // card without one.
+      main = h(ErrorPanel, { title: 'This card\'s hint is not a valid three-point estimate.', cause: f.hint_error,
+        fix: 'Correct the hint in the card\'s title or body, then retry.', onRetry: retry })
+    } else if (!hinted) {
       // A card with nothing to forecast yet: offer a hint instead of a dead end.
       main = h(HintPanel, { title: f.title || current.title, referenceClass: f.reference_class || null, calibration: f.calibration_summary || cal })
     } else {
@@ -1188,7 +1204,7 @@ function Page({ ctx, pane }) {
           : [
             h('select', { key: 'card', className: 'ep-select', 'aria-label': 'Kanban card', value: current ? keyOf(current) : '', onChange: e => choose(e.target.value), disabled: tasks.loading },
               h('option', { value: '' }, 'Choose a card…'),
-              list.map(t => h('option', { key: keyOf(t), value: keyOf(t) }, `${t.title}${t.hint ? '' : '  (no hint)'}${t.board !== 'default' ? ` · ${t.board}` : ''}`))),
+              list.map(t => h('option', { key: keyOf(t), value: keyOf(t) }, `${t.title}${t.hint ? '' : t.hint_error ? '  (invalid hint)' : '  (no hint)'}${t.board !== 'default' ? ` · ${t.board}` : ''}`))),
             current ? h('span', { key: 'b', className: 'ep-chip' }, current.board) : null,
             current ? h('span', { key: 's', className: 'ep-chip' }, current.status) : null],
         h('button', { type: 'button', className: 'ep-btn', onClick: loadTasks }, tasks.loading ? 'Loading…' : 'Refresh'),
@@ -1197,8 +1213,7 @@ function Page({ ctx, pane }) {
             ? h('span', { key: 'c', className: 'ep-count', role: 'status' }, `Showing ${list.length} of ${tasks.totalCount} open cards · ${withHint} shown have a hint`)
             : list.length ? h('span', { key: 'c', className: 'ep-count' }, `${withHint} of ${list.length} open cards have a hint`) : null)),
     h('main', { className: 'ep-main' + (tasks.loading && list.length ? ' is-busy' : ''), 'aria-busy': tasks.loading || (queue && rollup?.loading) || undefined },
-      errors.length && !tasks.degraded && !tasks.fault ? errors.map((e, i) =>
-        h(ErrorPanel, { key: 'e' + i, title: 'A board could not be read.', cause: e, fix: fixFor(e), onRetry: loadTasks })) : null,
+      boardAlerts && !alertsInBody ? boardAlerts : null,
       h('div', { className: 'ep-body' + (one ? ' one' : '') }, main)))
 }
 

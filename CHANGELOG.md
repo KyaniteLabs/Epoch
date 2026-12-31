@@ -37,6 +37,12 @@ The Hermes plugin's calibration release: a redesigned Desktop page that reads Ka
 - `hermes plugins validate` passes with 0 errors and 1 Catalog Rule 9 warning. The [plugin README](plugins/epoch-hermes/README.md#epoch-for-hermes-native-plugin) documents the Desktop dependency.
 - The manifest description now names `epoch_show` and `on_kanban_dispatch_tick`, and the npm pin is `@kyanitelabs/epoch@0.9.0` everywhere.
 
+### fix: the Desktop page's hint examples and error states say what is true
+
+- The empty panel advertised `epoch: 30m/2h/1d`, which the plugin's parser refuses: a hint is a bare triple followed by one unit for all three numbers. An operator who copied the example got an error instead of a forecast. The panel now shows `epoch: 30/120/480m` and `epoch: 1/2/3d` and states the rule. A Python test runs every example the page renders through the real parser.
+- A card whose hint was refused was reported as having no hint. The page now names the hint and the parser's reason ("malformed hint 'epoch: 30m/2h/1d' (expected e.g. 'epoch: 2/4/10h')"), says where to correct it, and the picker marks it "(invalid hint)" rather than "(no hint)".
+- A board that could not be read no longer also shows "No open Kanban cards." with advice to add a hint. The error alert, its fix and Retry stand alone.
+
 - Hermes plugin demo: `python plugins/epoch-hermes/scripts/demo.py` posts a P50/P90 Kanban comment through the claim and complete hooks and finishes in under 90 seconds, without a Hermes gateway or `npx`. Catalog PR text for Simon is in `docs/catalog-pr.md`.
 ### fix: the public benchmark no longer reports unknown contributors as a headcount
 

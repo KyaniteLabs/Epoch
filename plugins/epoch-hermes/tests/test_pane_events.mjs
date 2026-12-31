@@ -1040,7 +1040,9 @@ test('Queue Rollup says when a board has nothing to roll up, when it is capped, 
   await openRollup(h, { ...ROLLUP, estimated_cards: 0, unhinted_cards: 3, total_cards: 3, histogram: null, drivers: [], p10: null })
   const empty = h.nodes().find(n => n.props?.className === 'ep-empty')
   assert.equal(empty.props.role, 'status')
-  assert.deepEqual([...h.child('HintCard')].filter(n => n.type === 'code').map(n => n.props.children), ['epoch: 2/4/10h', 'epoch: 30m/2h/1d'])
+  // One unit for the whole triple: the parser refuses a per-number mix such as 30m/2h/1d.
+  assert.deepEqual([...h.child('HintCard')].filter(n => n.type === 'code').map(n => n.props.children), ['epoch: 2/4/10h', 'epoch: 30/120/480m', 'epoch: 1/2/3d'])
+  assert.ok(textOf(h, h.child('HintCard')).includes('with one unit for all three'))
   assert.equal(h.walk(empty).find(n => n.type === 'b').props.children, 'No open cards on this board carry a hint.')
   assert.ok(textOf(h, empty).includes('3 open cards have no hint'))
   assert.equal(h.nodes().some(n => n.type?.name === 'Chart'), false)
@@ -1172,6 +1174,83 @@ test('a card with no hint gets a reference-class chip to copy, or a starter temp
   await tick()
   assert.deepEqual(g.copied, ['legacy'])
   g.unmount(); g.dispose()
+})
+
+test('a card whose hint the parser refused is told which hint and why, never that it has none', async () => {
+  const refused = "malformed hint 'epoch: 30m/2h/1d' (expected e.g. 'epoch: 2/4/10h')"
+  for (const [title, problem] of [['Fix the importer epoch: 30m/2h/1d', refused],
+    ['Ship it epoch: 10/4/2h', "hint 'epoch: 10/4/2h': need optimistic <= most_likely <= pessimistic, got 10/4/2"]]) {
+    const h = await harness({ badges: false })
+    h.render()
+    h.requests.find(r => r.path === '/tasks').resolve({ tasks: [
+      { board: 'default', id: 't_bad', title, status: 'ready', hint: null, hint_error: problem }, TASKS[2]], iterations: 5000 })
+    h.requests.find(r => r.path === '/history').resolve({ items: [], calibration_summary: CAL })
+    await tick(); h.render()
+    // The picker separates a refused hint from no hint at all.
+    const labels = h.nodes().filter(n => n.type === 'option').map(n => n.props.children)
+    assert.ok(labels.includes(`${title}  (invalid hint)`), labels)
+    assert.ok(labels.includes(`${TASKS[2].title}  (no hint)`), labels)
+    h.nodes().find(n => n.type === 'select' && n.props['aria-label'] === 'Kanban card').props.onChange({ target: { value: 'default\u0000t_bad' } })
+    h.render()
+    // The backend's generic "no hint" sentence rides along; the page must not show it.
+    h.requests.filter(r => r.path.startsWith('/forecast')).at(-1).resolve({ ok: false, title, hint: null, hint_error: problem,
+      error: 'This card has no three-point hint. Add `epoch: 2/4/10h` to its title or body.', reference_class: { count: 6, optimistic: 5, most_likely: 10, pessimistic: 20 } })
+    await tick(); h.render()
+    const alert = h.nodes().find(n => n.type?.name === 'ErrorPanel')
+    assert.ok(alert, 'the refused hint is reported')
+    assert.equal(alert.props.title, 'This card\'s hint is not a valid three-point estimate.')
+    assert.equal(alert.props.cause, problem)
+    assert.equal(alert.props.fix, 'Correct the hint in the card\'s title or body, then retry.')
+    const text = textOf(h, h.child('ErrorPanel')) // the alert as it renders
+    assert.ok(text.includes(problem))
+    assert.equal(text.includes('has no three-point hint'), false)
+    assert.equal(text.includes('has no estimate hint yet'), false)
+    assert.equal(h.nodes().some(n => n.type?.name === 'HintPanel'), false)
+    h.unmount(); h.dispose()
+  }
+})
+
+test('a board that could not be read is reported, and is not also announced as empty', async () => {
+  const h = await harness({ badges: false })
+  h.render()
+  h.requests.find(r => r.path === '/tasks').resolve({ tasks: [], errors: ['default: database is locked'], iterations: 5000 })
+  h.requests.find(r => r.path === '/history').resolve({ items: [], calibration_summary: CAL })
+  await tick(); h.render()
+  const alert = h.nodes().find(n => n.type?.name === 'ErrorPanel')
+  assert.equal(alert.props.title, 'A board could not be read.')
+  assert.equal(alert.props.cause, 'default: database is locked')
+  assert.equal(alert.props.fix, 'Another process is writing to the board. Retry in a moment.')
+  // A board that did not answer is not an empty one: no branded panel, no advice to add a hint.
+  assert.equal(h.nodes().some(n => n.props?.className === 'ep-empty'), false)
+  assert.equal(h.nodes().some(n => n.type?.name === 'HintCard'), false)
+  assert.equal(textOf(h, h.nodes()).includes('No open Kanban cards.'), false)
+  // Nothing else was readable, so the one alert is the page (inside the body), not a strip over a blank pane.
+  const placed = () => { const nodes = h.nodes(); return { alerts: nodes.filter(n => n.type?.name === 'ErrorPanel').length,
+    alert: nodes.findIndex(n => n.type?.name === 'ErrorPanel'), body: nodes.findIndex(n => typeof n.props?.className === 'string' && n.props.className.startsWith('ep-body')) } }
+  let p = placed()
+  assert.equal(p.alerts, 1)
+  assert.ok(p.body >= 0 && p.alert > p.body, 'the alert sits inside the body')
+  // Retry asks again, and a board that answers with nothing on it is an empty board again.
+  alert.props.onRetry(); h.render()
+  h.requests.filter(r => r.path === '/tasks').at(-1).resolve({ tasks: [], errors: [], iterations: 5000 })
+  h.requests.filter(r => r.path === '/history').at(-1).resolve({ items: [] })
+  await tick(); h.render()
+  assert.equal(h.nodes().some(n => n.props?.className === 'ep-empty'), true)
+  assert.ok(textOf(h, h.nodes()).includes('No open Kanban cards.'))
+  assert.equal(h.nodes().some(n => n.type?.name === 'ErrorPanel'), false)
+  // While another board did answer, the same alert is a strip above that board's cards: still exactly one.
+  h.nodes().find(n => n.type === 'button' && n.props.children === 'Refresh').props.onClick(); h.render()
+  h.requests.filter(r => r.path === '/tasks').at(-1).resolve({ tasks: [TASKS[0]], errors: ['ops: database is locked'], iterations: 5000 })
+  h.requests.filter(r => r.path === '/history').at(-1).resolve({ items: [] })
+  await tick(); h.render()
+  h.requests.filter(r => r.path.startsWith('/forecast')).at(-1).resolve(FORECAST)
+  await tick(); h.render()
+  p = placed()
+  assert.equal(p.alerts, 1)
+  assert.ok(p.alert >= 0 && p.alert < p.body, 'the alert sits above the cards')
+  assert.equal(h.nodes().find(n => n.type?.name === 'ErrorPanel').props.cause, 'ops: database is locked')
+  assert.ok(h.nodes().some(n => n.props?.className === 'ep-lead'), 'the readable board still renders')
+  h.unmount(); h.dispose()
 })
 
 test('the calibration diagnosis reads plainly at 0, 2 and 8 runs, with or without P90s', async () => {
