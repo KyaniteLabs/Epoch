@@ -5,7 +5,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
 	computeTaskTypeCorrectionFactors,
 	computeGlobalCorrectionFactor,
@@ -444,11 +444,23 @@ describe("composePertCorrectionFactor", () => {
 	});
 });
 
+// The ledger fixtures below date their records relative to "now". The clock is frozen for those
+// suites so the relative dates can never drift onto a dated rule: on 2026-12-31, "240 days ago"
+// was 2026-05-05, the backfill signature date, and the exact-match pairs the win60 test seeds were
+// excluded as backfill, turning an expected median of 1.5 into 2.0. Only Date is faked; timers
+// stay real. No fixture offset in this file lands on 2026-05-05 from this anchor.
+const FROZEN_NOW = "2026-08-15T00:00:00.000Z";
+function freezeClock(): void {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(new Date(FROZEN_NOW));
+}
+
 describe("loadPertMatchedRecords / getPertToolTaskCorrection (ledger integration)", () => {
 	let previousDataDir: string | undefined;
 	let tempDataDir: string;
 
 	beforeEach(() => {
+		freezeClock();
 		previousDataDir = process.env["EPOCH_DATA_DIR"];
 		tempDataDir = mkdtempSync(join(tmpdir(), "epoch-pert-correction-test-"));
 		process.env["EPOCH_DATA_DIR"] = tempDataDir;
@@ -461,6 +473,7 @@ describe("loadPertMatchedRecords / getPertToolTaskCorrection (ledger integration
 			process.env["EPOCH_DATA_DIR"] = previousDataDir;
 		}
 		rmSync(tempDataDir, { recursive: true, force: true });
+		vi.useRealTimers();
 	});
 
 	function writeJsonl(filename: string, records: unknown[]): void {
@@ -586,7 +599,8 @@ describe("loadPertMatchedRecords / getPertToolTaskCorrection (ledger integration
 // trains on the PRE-correction basis (outputs.rawEstimate), the default
 // recency scheme is win60, and the machinery's gates apply unchanged.
 // Fixture dates are relative to Date.now() so pairs stay inside the win60
-// default window on every run (same convention as estimate-basis.test.ts).
+// default window on every run (same convention as estimate-basis.test.ts);
+// the clock is frozen so they cannot drift onto a dated rule (see freezeClock).
 // ---------------------------------------------------------------------------
 
 describe("loadReferenceClassMatchedRecords / getReferenceClassToolTaskCorrection (ledger integration)", () => {
@@ -594,6 +608,7 @@ describe("loadReferenceClassMatchedRecords / getReferenceClassToolTaskCorrection
 	let tempDataDir: string;
 
 	beforeEach(() => {
+		freezeClock();
 		previousDataDir = process.env["EPOCH_DATA_DIR"];
 		tempDataDir = mkdtempSync(join(tmpdir(), "epoch-rce-correction-test-"));
 		process.env["EPOCH_DATA_DIR"] = tempDataDir;
@@ -606,6 +621,7 @@ describe("loadReferenceClassMatchedRecords / getReferenceClassToolTaskCorrection
 			process.env["EPOCH_DATA_DIR"] = previousDataDir;
 		}
 		rmSync(tempDataDir, { recursive: true, force: true });
+		vi.useRealTimers();
 	});
 
 	function writeJsonl(filename: string, records: unknown[]): void {
