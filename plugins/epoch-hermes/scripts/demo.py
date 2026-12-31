@@ -82,6 +82,7 @@ def _ensure_sdk() -> None:
     stub = PLUGIN_DIR / "tests" / "sdk_stub.py"
     spec = importlib.util.spec_from_file_location("epoch_demo_sdk_stub", stub)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # its dataclasses look their module up here (Python <= 3.13)
     spec.loader.exec_module(module)
     module.install()
 
