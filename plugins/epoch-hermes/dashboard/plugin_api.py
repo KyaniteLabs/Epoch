@@ -76,7 +76,7 @@ router = APIRouter()
 
 
 def _plugin():
-    """The loaded Epoch plugin module (its registered ``_ctx`` resolves settings), else a private copy."""
+    """The loaded Epoch plugin module (its bound ``_services`` resolves settings), else a private copy."""
     target = (PLUGIN_DIR / "__init__.py").resolve()
     fallback = None
     for module in list(sys.modules.values()):
@@ -88,7 +88,7 @@ def _plugin():
                 continue
         except OSError:
             continue
-        if getattr(module, "_ctx", None) is not None:
+        if getattr(module, "_services", None) is not None:
             return module
         fallback = fallback or module
     return fallback if fallback is not None else _private()
@@ -116,7 +116,7 @@ def _iterations(mod, settings: Dict[str, Any]) -> int:
 
 
 def _settings(mod) -> Dict[str, Any]:
-    if getattr(mod, "_ctx", None) is not None:
+    if getattr(mod, "_services", None) is not None:
         return mod.snapshot_settings()
     out = dict(mod.DEFAULTS)
     try:

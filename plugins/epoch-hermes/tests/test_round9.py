@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from conftest import fire
+
 
 @pytest.mark.parametrize(
     "hint",
@@ -149,14 +151,21 @@ def test_r9_corrupt_state_notifies_claim_without_claiming_retry(
     run_id = board.claim(task_id)
     state_path = tmp_path / "state.json"
     state_path.write_text("{not-json", encoding="utf-8")
-    ctx.state = type("CorruptPluginState", (), {"path": state_path})()
+    class CorruptState:  # Hermes PluginState fails closed on a malformed file
+        def get(self, key, default=None):
+            raise RuntimeError(f"Cannot parse plugin state {state_path}: Expecting value")
+
+        def set(self, key, value):
+            raise RuntimeError(f"Cannot parse plugin state {state_path}: Expecting value")
+
+    ctx.services.state = CorruptState()
     ran = []
     monkeypatch.setattr(
         plugin, "_JOBS", {"claimed": lambda *args, **kwargs: ran.append(args)}
     )
     monkeypatch.setattr(plugin, "_maybe_reconcile", lambda: None)
 
-    plugin._on_claimed(task_id, None, run_id)
+    fire(plugin, "kanban_task_claimed", task_id=task_id, run_id=run_id)
 
     comments = board.bodies(task_id)
     assert not ran

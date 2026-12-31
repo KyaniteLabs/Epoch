@@ -145,7 +145,7 @@ def test_dead_lettered_actual_is_not_enqueued_again(plugin, make_ctx, tmp_path, 
 
 
 def make_ctx_state(plugin):
-    return plugin._ctx.state.get(plugin.OUTBOX_KEY, {})
+    return plugin._services.state.get(plugin.OUTBOX_KEY, {})
 
 
 def test_reconcile_runs_epoch_jobs_sequentially(plugin, make_ctx, tmp_path, monkeypatch):

@@ -76,7 +76,7 @@ def env(tmp_path, monkeypatch):
     api.PLUGIN_DIR.mkdir()
     (api.PLUGIN_DIR / "__init__.py").write_bytes((PLUGIN_DIR / "__init__.py").read_bytes())
     plugin = api._plugin()
-    assert plugin._ctx is None
+    assert plugin._services is None
     config = home / "config.yaml"
 
     def set_mode(mode=""):
@@ -175,7 +175,7 @@ def test_cold_start_reads_all_active_boards_without_advancing_overdue_tasks(env,
     assert forecast["ok"] and forecast["board"] == "north_ops" and forecast["status"] == "scheduled"
     assert forecast["percentiles_days"]["p50"] == 0.5
     assert snapshot() == before
-    assert env.plugin._ctx is None
+    assert env.plugin._services is None
     assert env.client.get("/api/plugins/epoch/forecast",
                           params={"board": "retired", "task_id": retired}).status_code == 404
 
@@ -648,7 +648,7 @@ def test_rollup_is_read_only_on_a_cold_start(env, monkeypatch):
     # A board Hermes has not initialized yet is "no such board", and stays uninitialized.
     fresh = db.kanban_db_path(board="fresh")
     assert env.client.get(ROLLUP, params={"board": "fresh"}).status_code == 404
-    assert not fresh.exists() and env.plugin._ctx is None
+    assert not fresh.exists() and env.plugin._services is None
 
 
 def test_rollup_validates_board_workers_and_statuses(env):

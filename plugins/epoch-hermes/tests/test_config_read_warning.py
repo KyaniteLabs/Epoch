@@ -5,11 +5,14 @@ import logging
 
 
 def test_failing_config_read_warns_once_and_uses_the_default(plugin, caplog):
-    class BrokenCtx:
-        def get_config(self, key, default=None):
+    class BrokenSettings:
+        def get(self, key, default=None):
             raise RuntimeError("config store unreadable")
 
-    plugin._ctx = BrokenCtx()
+    class BrokenServices:
+        settings = BrokenSettings()
+
+    plugin._services = BrokenServices()
     with caplog.at_level(logging.WARNING, logger=plugin.logger.name):
         first = plugin._cfg("iterations")
         second = plugin._cfg("iterations")

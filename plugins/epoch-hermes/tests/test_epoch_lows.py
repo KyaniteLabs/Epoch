@@ -2,7 +2,7 @@
 import os
 import sys
 
-from conftest import load_plugin
+from conftest import fire, load_plugin
 
 
 def test_hours_below_one_print_as_minutes():
@@ -45,11 +45,11 @@ def test_completion_retries_the_outbox_at_most_every_interval(monkeypatch):
     monkeypatch.setattr(p, "_cfg", lambda key, settings=None: False)  # record_actuals off
     clock = [1_000_000.0]
     monkeypatch.setattr(p.time, "time", lambda: clock[0])
-    p._on_completed(task_id="t1")
-    p._on_completed(task_id="t2")
+    fire(p, "kanban_task_completed", task_id="t1")
+    fire(p, "kanban_task_completed", task_id="t2")
     assert replays == [1]
     clock[0] += p.OUTBOX_REPLAY_INTERVAL_SECONDS + 1
-    p._on_completed(task_id="t3")
+    fire(p, "kanban_task_completed", task_id="t3")
     assert replays == [1, 1]
 
 

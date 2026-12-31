@@ -9,6 +9,9 @@ P50/P90 estimates on your Hermes Kanban board, calibrated against the actuals yo
 > **Disclosure.** This plugin shells out to `npx -y @kyanitelabs/epoch@0.9.0` (downloads Epoch
 > from npm on first run; needs **Node >= 22** and `npx` on `PATH`). The child process gets a
 > **scrubbed environment**: only the variables listed under "Environment passed to Epoch" below.
+> The hooks also run Hermes' own public `hermes kanban` CLI, one short-lived process per board
+> read or comment, with only a task id, a board slug and the plugin's comment body; see
+> "Hermes Kanban access" below.
 > Your parent environment, API keys and Hermes secrets are never passed through. The ledger and run bindings live under
 > `<HERMES_HOME>/plugin-data/epoch/` (the root Hermes home, shared by every profile) unless you set
 > `epoch_data_dir`. Epoch telemetry is **forced off** for every plugin run (`EPOCH_TELEMETRY=0`,
@@ -21,9 +24,10 @@ P50/P90 estimates on your Hermes Kanban board, calibrated against the actuals yo
 > boards and read card titles, bodies and run start times through SQLite in read-only mode. Reads work
 > before tool discovery and leave card status and events untouched. The picker shows
 > up to 200 open cards, displays the total when more are available, and reports read
-> failures with Retry. The hooks use the public `ctx.dispatch_tool` API for
-> `kanban_show` and `kanban_comment`. `hermes plugins validate` passes with 0 errors
-> and 1 Catalog Rule 9 warning for the Desktop dependency.
+> failures with Retry. The plugin is declared with the public `hermes_sdk` (`plugin = Plugin()`:
+> `@plugin.tool`, `@plugin.on(kanban.task.claimed)`, `@plugin.command("epoch")`, `@plugin.setup`)
+> and imports nothing else from Hermes. `hermes plugins validate --require-sdk` passes with 0
+> errors and 1 Catalog Rule 9 warning, the one above for the Desktop dependency.
 
 | Surface | What it does |
 |---|---|
@@ -40,8 +44,12 @@ hermes plugins install KyaniteLabs/Epoch/plugins/epoch-hermes   # or symlink int
 hermes plugins enable epoch
 ```
 
-Enable it in every profile that runs a Kanban dispatcher or worker. Requires Hermes >= 0.21.6,
-Node >= 22 and `npx` on PATH. No API key or secret. The first claim may take a few seconds while
+Enable it in every profile that runs a Kanban dispatcher or worker. Requires Hermes >= 1.1.0,
+the first release that ships `hermes_sdk`; Node >= 22 and `npx` on PATH; and the `hermes`
+launcher on PATH (or beside the interpreter Hermes runs on), which the hooks need for board
+reads and comments. A Hermes release before 1.1.0 refuses this version at install
+(`requires_hermes: ">=1.1.0"`), so those homes stay safely on 0.8.0. No API key or secret. The
+first claim may take a few seconds while
 `npx` downloads Epoch; an npm `min-release-age` policy can block the pinned version until it ages
 (the job stays in the outbox and retries). Settings (all optional) under `plugins.entries.epoch.settings` in
 `config.yaml`:
@@ -185,18 +193,29 @@ plugin, ledger and Epoch CLI stay on the Hermes host.
   slow first `npx`), the claim side records the actual after it stores the binding. Epoch accepts
   one actual per estimate, and the bindings store marks the run recorded, so each run is recorded
   once.
-- **Process lifecycle.** Each job goes into a profile-local outbox before it starts. Outbox
-  updates take a cross-process lock so concurrent Hermes processes cannot lose an enqueue or
-  double-claim a lease. When the process exits, the plugin waits up to `shutdown_wait_seconds`
+- **Process lifecycle.** Each job goes into a profile-local outbox (Hermes' plugin state) before
+  it starts. Outbox updates hold a plugin-owned cross-process lock
+  (`<profile>/plugin-data/epoch/.hermes-outbox.lock`) across the whole read-modify-write, so
+  concurrent Hermes processes cannot lose an enqueue or double-claim a lease. When the process
+  exits, the plugin waits up to `shutdown_wait_seconds`
   for in-flight work. Anything left over (for example, a one-shot CLI that exits or is killed)
   replays the next time the plugin loads in that profile, up to 5 attempts within 7 days.
 - **Missed completions are caught.** The completion hook fires only in the profile that finished
   the run. If that profile does not enable the plugin, the run's actual would never be recorded.
   So at load, on new claims and on dispatcher ticks at most every 10 minutes, the plugin checks up to 25 unrecorded
   runs against the board, logs a WARNING for each one that completed, and records it.
-- **Hermes Kanban access.** Hooks use public `ctx.dispatch_tool` calls for `kanban_show` and
-  `kanban_comment`. Background threads run under `contextvars.copy_context()`, so the event's
-  profile settings and state follow the job. The Desktop page uses Hermes' internal Kanban modules
+- **Hermes Kanban access.** The SDK's `services.tools.call` reaches a tool only from inside a
+  running tool call, and these hooks are not one, so the hooks read and comment on the board
+  through Hermes' public `hermes kanban` CLI instead: `show --json` for a read, `comment` for the
+  audit comment, one short-lived Hermes process each. That process gets `HERMES_HOME` pinned to
+  the serving profile and a small allow-list (path, locale, temp, Python, the board's location and
+  the profile identity); never API keys or the rest of the environment. The CLI's task record
+  carries no `current_run_id`, so the plugin rebuilds it as the one run still `running`, and
+  claims nothing when the record disagrees. A board operation costs about 0.4 s. The `hermes`
+  launcher is found on `PATH`, else beside the interpreter Hermes runs on; without it the job
+  stays in the outbox and is retried. Background threads run under `contextvars.copy_context()`,
+  and the activation's `Services` are already bound to one profile, so the event's settings and
+  state follow the job. The Desktop page uses Hermes' internal Kanban modules
   to read multiple boards through read-only SQLite, including on a cold start before tool discovery;
   the queue rollup and the run start times behind the NOW line go through the same read-only
   connections (SQLite itself rejects a write through them), and the calibration and reference-class
@@ -211,7 +230,7 @@ plugin, ledger and Epoch CLI stay on the Hermes host.
 python plugins/epoch-hermes/scripts/demo.py
 ```
 
-Drives the real `kanban_task_claimed` and `kanban_task_completed` hooks against an in-memory board and prints the P50/P90 card plus the wall-clock actual. It finishes in under 90 seconds. `HERMES_HOME` and the ledger are temporary directories created for that run. The script does not install Hermes, run `hermes update`, restart a gateway, or call `npx`. With `dist/index.js` built it uses that local CLI; otherwise it uses `tests/fake_epoch.py` and says so. Set `EPOCH_DEMO_COMMAND` to a local `epoch` binary to override.
+Drives the real `kanban_task_claimed` and `kanban_task_completed` hooks against an in-memory board and prints the P50/P90 card plus the wall-clock actual. It finishes in under 90 seconds. `HERMES_HOME` and the ledger are temporary directories created for that run. Where Hermes is not installed, the demo (and the unit tests) use `tests/sdk_stub.py`, a stand-in for the few `hermes_sdk` decorators and event types the plugin declares; every job that has Hermes runs the same tests against the real SDK. The script does not install Hermes, run `hermes update`, restart a gateway, or call `npx`. With `dist/index.js` built it uses that local CLI; otherwise it uses `tests/fake_epoch.py` and says so. Set `EPOCH_DEMO_COMMAND` to a local `epoch` binary to override.
 
 The catalog PR text for Simon is [`docs/catalog-pr.md`](../../docs/catalog-pr.md). Kanban access uses the local Hermes host, and `requires_env` is empty.
 

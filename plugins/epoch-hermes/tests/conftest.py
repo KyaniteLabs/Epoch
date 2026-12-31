@@ -1,10 +1,12 @@
 """Shared harness for the epoch-hermes plugin tests.
 
-Unit tests use :class:`FakeCtx` — a stand-in for Hermes' PluginContext whose ``get_config`` and
-``state`` are scoped by a ContextVar, exactly like Hermes resolves the active profile through
-``_HERMES_HOME_OVERRIDE`` — plus an in-memory board behind ``dispatch_tool`` that speaks the
-public ``kanban_show`` / ``kanban_comment`` contract. ``test_hermes_e2e.py`` repeats the key
-scenarios against real Hermes in separate processes.
+Unit tests run the plugin's ``hermes_sdk`` declaration against :class:`FakeCtx` — a stand-in for
+an activation's ``Services`` whose settings and state are scoped by a ContextVar, exactly like
+Hermes binds one profile per activation — plus an in-memory board behind the plugin's board seam
+that speaks the public ``kanban_show`` / ``kanban_comment`` contract. ``test_hermes_e2e.py``
+repeats the key scenarios against real Hermes in separate processes.
+
+``hermes_sdk`` is the real package wherever Hermes is importable and :mod:`sdk_stub` elsewhere.
 """
 from __future__ import annotations
 
@@ -25,6 +27,12 @@ PLUGIN_DIR = Path(__file__).resolve().parent.parent
 FAKE_EPOCH = Path(__file__).resolve().parent / "fake_epoch.py"
 PROFILE: contextvars.ContextVar[str] = contextvars.ContextVar("test_profile", default="default")
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sdk_stub  # noqa: E402
+
+sdk_stub.install()
+from hermes_sdk import HookContext, SetupContext  # noqa: E402
+
 
 def load_plugin():
     name = f"epoch_hermes_under_test_{uuid.uuid4().hex[:8]}"
@@ -33,6 +41,59 @@ def load_plugin():
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+def activate(plugin, ctx):
+    """Run the plugin's ``@plugin.setup`` against *ctx*, then expose what it declared, test-shaped.
+
+    The real board bridge runs ``hermes kanban``; here the plugin's one board seam speaks to the
+    in-memory board, so hooks, tools and the command are the plugin's own functions.
+    """
+    declaration = plugin.plugin
+    plugin._board_call = ctx.board_call
+    setup = declaration.initializer
+    assert setup is not None, "the plugin declares @plugin.setup"
+    setup(SetupContext("epoch", ctx.services, ctx.on_unload, ctx.spawn))
+    hook_ctx = HookContext("epoch", _services=ctx.services)
+    for sub in declaration.subscriptions:
+        ctx.hooks[sub.hook.name] = _hook_caller(sub, hook_ctx)
+    for tool in declaration.tools:
+        ctx.tools[tool.name] = {"schema": {"name": tool.name, **tool.schema}, "handler": tool.function,
+                                "description": tool.summary or tool.description,
+                                "toolset": tool.toolset, "emoji": tool.emoji}
+    for ext in declaration.extensions:
+        ctx.commands[ext.name] = {"handler": ext.callback, "description": ext.description,
+                                  "args_hint": ext.args_hint}
+    return ctx
+
+
+def call_tool(plugin, name, **arguments):
+    """Run one declared tool the way Hermes does: strict parse, then the handler with a ToolCall."""
+    from hermes_sdk import ToolCall
+
+    tool = next(t for t in plugin.plugin.tools if t.name == name)
+    return tool.run(ToolCall("", _services=getattr(plugin, "_services", None)), tool.parse(arguments))
+
+
+def _hook_caller(sub, hook_ctx):
+    """``hook(task_id=…, board=…, run_id=…)``: the native-hook call shape tests use."""
+    defaults = {"profile_name": PROFILE.get(), "board": None}
+    if sub.hook.name == "on_kanban_dispatch_tick":
+        defaults.update(dry_run=True, outcome="idle", result={})
+    else:
+        defaults.update(task_id="", run_id=None)
+
+    def call(**kwargs):
+        payload = {**defaults, **{k: v for k, v in kwargs.items() if k not in defaults or v is not None}}
+        return sub.callback(hook_ctx, sub.hook.snapshot(payload))
+
+    return call
+
+
+def fire(plugin, name, **fields):
+    """Call one declared hook by its native name with a payload, as Hermes delivers it."""
+    sub = next(s for s in plugin.plugin.subscriptions if s.hook.name == name)
+    return _hook_caller(sub, HookContext("epoch", _services=getattr(plugin, "_services", None)))(**fields)
 
 
 class FakeBoard:
@@ -111,14 +172,63 @@ class FakeState:
         with self._lock:
             self._bucket()[key] = json.loads(json.dumps(value))
 
-    def update(self, key, mutator, default=None):
-        """Hold the lock across get→mutate→set (what Hermes get/set alone cannot do)."""
+    def delete(self, key):
         with self._lock:
-            current = self._bucket().get(key, default)
-            current = json.loads(json.dumps(current))
-            updated = mutator(current)
-            self._bucket()[key] = json.loads(json.dumps(updated))
-            return json.loads(json.dumps(updated))
+            self._bucket().pop(key, None)
+
+
+class _FakeSettings:
+    def __init__(self, ctx):
+        self._ctx = ctx
+
+    def get(self, key, default=None):
+        return self._ctx.get_config(key, default)
+
+
+class _FakeEvents:
+    SINK = None  # a list a test may set to record every activation's events
+
+    def __init__(self):
+        self.emitted: list = []
+
+    def emit(self, event, payload=None):
+        record = (event, dict(payload or {}))
+        self.emitted.append(record)
+        if _FakeEvents.SINK is not None:
+            _FakeEvents.SINK.append(record)
+        return True
+
+
+class _FakePolicy:
+    deny = None  # tests may set a path -> refusal callable
+
+    def check_write(self, path):
+        return self.deny(path) if self.deny else None
+
+
+class FakeServices:
+    """An activation's ``Services``: profile-scoped settings and state, a recording event service,
+    and the profile paths Hermes would derive from ``HERMES_HOME``."""
+
+    def __init__(self, ctx):
+        self._ctx = ctx
+        self.settings = _FakeSettings(ctx)
+        self.state = ctx.state
+        self.events = _FakeEvents()
+        self.policy = _FakePolicy()
+
+    @property
+    def profile_home(self) -> Path:
+        raw = (os.environ.get("HERMES_HOME") or "").strip()
+        return Path(os.path.expanduser(raw)) if raw else Path.home() / ".hermes"
+
+    @property
+    def data_dir(self) -> Path:
+        return self.profile_home / "plugin-data" / "epoch"
+
+    @property
+    def profile(self) -> str:
+        return PROFILE.get()
 
 
 class FakeCtx:
@@ -129,8 +239,10 @@ class FakeCtx:
         self.settings_by_profile = settings_by_profile
         self.state_store: dict = {}
         self.state = FakeState(self.state_store, threading.Lock())
+        self.services = FakeServices(self)
         self.hooks, self.tools, self.commands = {}, {}, {}
         self.dispatch_calls = []
+        self.cleanups: list = []
 
     def get_config(self, key, default=None):
         settings = self.settings_by_profile.get(PROFILE.get(), {})
@@ -138,18 +250,55 @@ class FakeCtx:
             return "epoch-not-configured-in-this-test"  # never fall through to real npx
         return settings.get(key, default)
 
+    def board_call(self, tool, args):
+        """The plugin's board seam, answering with the in-memory board's tool JSON."""
+        return self.dispatch_tool(tool, args)
+
     def dispatch_tool(self, tool, args, **_):
         self.dispatch_calls.append((PROFILE.get(), tool, dict(args)))
         return self.board.dispatch(tool, args)
 
-    def register_hook(self, name, cb):
-        self.hooks[name] = cb
+    def on_unload(self, callback):
+        self.cleanups.append(callback)
 
-    def register_tool(self, name, **kw):
-        self.tools[name] = kw
+    def spawn(self, coro, name=None):  # pragma: no cover - the plugin starts threads, not tasks
+        coro.close()
+        raise RuntimeError("FakeCtx runs no event loop")
 
-    def register_command(self, name, **kw):
-        self.commands[name] = kw
+    def unload(self):
+        while self.cleanups:
+            self.cleanups.pop()()
+
+
+class FileState:
+    """A ``StateService`` backed by one JSON file, read with Hermes PluginState's fail-closed rules."""
+
+    def __init__(self, plugin, path):
+        self.plugin, self.path = plugin, Path(path)
+
+    def get(self, key, default=None):
+        return json.loads(json.dumps(self.plugin._read_json_file(self.path).get(key, default)))
+
+    def set(self, key, value):
+        data = self.plugin._read_json_file(self.path)
+        data[key] = json.loads(json.dumps(value))
+        self.plugin._write_json_file(self.path, data)
+
+    @classmethod
+    def services(cls, plugin, path) -> "BareServices":
+        """``Services`` whose state is this file and whose data dir is the file's directory."""
+        return BareServices(cls(plugin, path), Path(path).parent)
+
+
+class BareServices:
+    """The least an activation's ``Services`` can be, for tests that drive outbox APIs directly."""
+
+    def __init__(self, state, data_dir, settings=None):
+        self.state = state
+        self.data_dir = Path(data_dir)
+        self.profile_home = Path(data_dir)
+        self.settings = settings or type("S", (), {"get": staticmethod(lambda key, default=None: default)})()
+        self.policy = type("P", (), {"check_write": staticmethod(lambda path: None)})()
 
 
 def fake_cmd(tmp: Path, tag: str = "", **env) -> str:
@@ -176,15 +325,17 @@ def board():
 
 @pytest.fixture
 def make_ctx(plugin, board, tmp_path):
+    made = []
+
     def _make(settings_by_profile):
         # Shared bindings/ledger dir across profiles in a test (set the same epoch_data_dir in
         # dispatcher + worker). Callers may override per profile.
         shared = str(tmp_path)
         for settings in settings_by_profile.values():
             settings.setdefault("epoch_data_dir", shared)
-        ctx = FakeCtx(board, settings_by_profile)
-        plugin.register(ctx)
-        # register() starts a background reconcile pass. If it is still running when the test
+        ctx = activate(plugin, FakeCtx(board, settings_by_profile))
+        made.append(ctx)
+        # Setup starts a background reconcile pass. If it is still running when the test
         # creates its bindings it records the actual itself and steals the test's board and ledger
         # calls. Let it finish against the still-empty store so the test owns every call.
         for thread in threading.enumerate():
@@ -193,3 +344,5 @@ def make_ctx(plugin, board, tmp_path):
         return ctx
     yield _make
     plugin.wait_for_inflight(10)
+    for ctx in made:  # what Hermes does on unload: the plugin's cleanup callbacks, last first
+        ctx.unload()

@@ -29,15 +29,18 @@ Design notes (see README "How it works"):
 * The Epoch child gets a scrubbed environment (allow-listed PATH/HOME/locale/Node/npm/proxy
   vars only), ``EPOCH_DATA_DIR`` pinned to the ledger dir and ``EPOCH_TELEMETRY=0``. The ledger
   defaults to ``<HERMES_HOME root>/plugin-data/epoch`` so every profile shares it.
-* Board access goes through the public ``ctx.dispatch_tool`` surface (``kanban_show`` /
-  ``kanban_comment``); Desktop updates use the optional public plugin event bridge.
-* Background work runs on a thread started under ``contextvars.copy_context()`` so the event's
-  profile (HERMES_HOME override, settings, plugin state) follows the job. Settings are also
-  snapshotted in the hook's own context.
-* Lifecycle: every job is written to a profile-scoped outbox before it starts and removed when it
-  reaches a terminal state. Outbox read-modify-write holds a cross-process lock on the plugin
-  state file (same lockfile convention as Hermes PluginState) so concurrent processes cannot
-  lose an enqueue or double-claim a lease. At interpreter exit the plugin waits (bounded by
+* Board access goes through Hermes' public ``hermes kanban`` CLI (``show --json`` /
+  ``comment``). The SDK's ``services.tools.call`` reaches a tool only from inside a running tool
+  call, and these hooks are not one. Desktop updates go through ``services.events.emit``.
+* Background work runs on a thread started under ``contextvars.copy_context()`` so the caller's
+  ContextVars follow the job; the activation's ``Services`` are already bound to one profile.
+  Settings are also snapshotted in the hook's own context.
+* Lifecycle: every job is written to a profile-scoped outbox (``services.state``) before it
+  starts and removed when it reaches a terminal state. Outbox read-modify-write holds a
+  plugin-owned cross-process lock across the whole get→mutate→set (``services.state`` locks each
+  call on its own) so concurrent processes cannot lose an enqueue or double-claim a lease.
+  ``@plugin.setup`` binds the activation; unloading releases it, and in-flight jobs then fail and
+  replay on the next load. At interpreter exit the plugin waits (bounded by
   ``shutdown_wait_seconds``) for in-flight jobs; anything still unfinished (or killed by
   ``os._exit``) is replayed the next time the plugin loads in that profile.
 
@@ -55,6 +58,7 @@ import os
 import random
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -64,11 +68,22 @@ import tempfile
 from contextlib import contextmanager, suppress
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple, get_args
+
+from pydantic import Field
+
+from hermes_sdk import CommandContext, HookContext, Plugin, ToolCall
+from hermes_sdk.hooks import DispatchTick, TaskClaimed, TaskCompleted, kanban
+from hermes_sdk.services import Services, SetupContext
 
 logger = logging.getLogger(__name__)
 
-PANE_VIEWS = ("bars", "cdf", "dots")
+# The declaration Hermes loads. Nothing may rebind this name: Hermes recognises an SDK package by
+# the module-level ``plugin = Plugin()`` binding, and a ``register(ctx)`` would override it.
+plugin = Plugin()
+
+_View = Literal["bars", "cdf", "dots"]
+PANE_VIEWS: Tuple[str, ...] = get_args(_View)
 _ITEM_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,80}")
 PANE_SETUP = ("Check that Epoch is on in Desktop Capabilities -> Plugins; enabling the pane is "
               "the one step a person does, then the agent can open it with epoch_show.")
@@ -82,21 +97,17 @@ def _valid_view(payload: Any) -> bool:
 
 
 def _broadcast_pane_event(event: str, payload: Dict[str, Any]) -> bool:
-    """Only invalidation or bounded view state may cross the local Desktop bridge."""
+    """Only invalidation or bounded view state may cross the public plugin event service."""
     if not ((event == "data.updated" and isinstance(payload, dict) and not payload)
             or (event == "view.set" and _valid_view(payload))):
         return False
-    if "tui_gateway.server" not in sys.modules:
+    if _services is None:
         return False
     try:
-        from hermes_cli.plugin_events import broadcast_plugin_event
-    except ImportError:
-        return False
-    try:
-        broadcast_plugin_event("epoch", event, payload)
-        return True  # Sent, not proof of a listening Desktop client.
+        # True means Hermes accepted the event, not proof of a listening Desktop client.
+        return _services.events.emit(event, payload) is True
     except (Exception, SystemExit):
-        # A bridge importing an unavailable gateway runtime must not end the tool process.
+        # An event service that cannot reach a gateway runtime must not end the tool process.
         logger.debug("epoch: Desktop event was not delivered", exc_info=True)
         return False
 
@@ -189,7 +200,10 @@ _TYPE_WORDS = {
     "design": ("design", "icon", "ui", "mock"),
 }
 
-_ctx = None
+_services: Optional[Services] = None  # the activation's services, bound by ``@plugin.setup``
+_launcher: Optional[str] = None  # the ``hermes`` executable the board bridge runs, found at setup
+_data_dir_writable: Optional[bool] = None  # the host's write decision for ``services.data_dir``
+_reconcile_thread: Optional[threading.Thread] = None  # the pass ``_maybe_reconcile`` last started
 _inflight: Dict[str, threading.Thread] = {}
 _inflight_lock = threading.Lock()
 _outbox_lock = threading.Lock()
@@ -201,7 +215,7 @@ class EstimateInputError(ValueError):
 
 
 class BoardError(RuntimeError):
-    """A kanban tool call through ``ctx.dispatch_tool`` returned an error."""
+    """A board operation through the public ``hermes kanban`` CLI returned an error."""
 
 
 # --------------------------------------------------------------------------- settings
@@ -210,12 +224,19 @@ class BoardError(RuntimeError):
 _config_warned = False
 
 
+def _svc() -> Services:
+    """The activation's services; a call outside one (or after unload) has no profile."""
+    if _services is None:
+        raise RuntimeError("epoch plugin is not active")
+    return _services
+
+
 def _cfg(key: str, settings: Optional[Dict[str, Any]] = None) -> Any:
     global _config_warned
     if settings is not None and key in settings:
         return settings[key]
     try:
-        val = _ctx.get_config(key, None) if _ctx is not None else None
+        val = _services.settings.get(key, None) if _services is not None else None
     except Exception as exc:
         if not _config_warned:  # once: a broken config store would otherwise repeat on every read
             _config_warned = True
@@ -740,7 +761,7 @@ def estimate(title: str, body: str = "", *, explicit: Optional[Dict[str, Any]] =
             "raw": d, "hint_error": problem}
 
 
-# --------------------------------------------------------------------------- board (public tools)
+# --------------------------------------------------------------------------- board (public kanban contract)
 
 
 def _load_tool_json(raw: Any) -> Dict[str, Any]:
@@ -755,20 +776,100 @@ def _load_tool_json(raw: Any) -> Dict[str, Any]:
     return data
 
 
+# --------------------------------------------------------------------------- board (public hermes kanban CLI)
+#
+# ``services.tools.call`` reaches a tool only from inside a running tool call (Hermes binds the
+# caller's grant there), and these hooks are not one, so board access goes through the public
+# ``hermes kanban`` CLI instead: one short-lived Hermes child per board operation. Only a task
+# id, a board slug and a comment body cross that boundary.
+
+
+# What the Hermes child may inherit: the runtime variables a launcher needs (path, locale, temp,
+# Python) and the board's own location and profile identity. Never credentials, never the rest of
+# ``os.environ``. ``HERMES_HOME`` is pinned separately to the serving profile.
+_BOARD_ENV_ALLOW = (
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+    "TMPDIR", "TMP", "TEMP", "SYSTEMROOT", "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA",
+    "USERPROFILE", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+    "PYTHONPATH", "PYTHONHOME", "PYTHONUTF8", "PYTHONIOENCODING", "VIRTUAL_ENV",
+    "HERMES_KANBAN_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD",
+    "HERMES_PROFILE", "HERMES_PROFILE_NAME",
+)
+BOARD_TIMEOUT_SECONDS = 30.0
+# tool name -> (CLI verb, flags)
+_BOARD_TOOLS = {"kanban_show": ("show", "--json"), "kanban_comment": ("comment",)}
+
+
+def _find_hermes() -> Optional[str]:
+    """The ``hermes`` launcher: on PATH, else beside the interpreter Hermes itself runs on."""
+    found = shutil.which("hermes")
+    if found:
+        return found
+    sibling = Path(sys.executable).with_name("hermes" + (".exe" if os.name == "nt" else ""))
+    return str(sibling) if sibling.is_file() else None
+
+
+def _board_call(tool: str, args: Mapping[str, Any]) -> Any:
+    """Run one ``hermes kanban`` command; returns what the ``kanban_*`` tools return.
+
+    Raises :class:`BoardError` for a missing launcher, a timeout, a non-zero exit or output that
+    is not the CLI's JSON record.
+    """
+    if _launcher is None:
+        raise BoardError(f"{tool}: the hermes CLI was not found on PATH, so the board is unreachable")
+    services = _svc()
+    verb, *flags = _BOARD_TOOLS[tool]
+    cmd = [_launcher, "kanban"]
+    if args.get("board"):
+        cmd += ["--board", str(args["board"])]
+    cmd += [verb, str(args["task_id"]), *flags]
+    if tool == "kanban_comment":
+        cmd += [str(args["body"])]
+    env = {k: os.environ[k] for k in _BOARD_ENV_ALLOW if os.environ.get(k)}
+    env["HERMES_HOME"] = str(services.profile_home)
+    try:
+        proc = _run_group(cmd, BOARD_TIMEOUT_SECONDS, env)
+    except (FileNotFoundError, PermissionError) as exc:
+        raise BoardError(f"{tool}: hermes CLI not runnable: {exc}") from None
+    except subprocess.TimeoutExpired:
+        raise BoardError(f"{tool}: hermes kanban timed out after {BOARD_TIMEOUT_SECONDS:g}s") from None
+    except OSError as exc:
+        raise BoardError(f"{tool}: hermes kanban failed to start: {exc}") from None
+    out = (proc.stdout or "").strip()
+    tail = _redact_home((proc.stderr or "").strip()[-500:] or out[-500:])
+    if proc.returncode != 0:
+        raise BoardError(f"{tool}: {tail or f'hermes kanban exited {proc.returncode}'}")
+    if tool == "kanban_comment":
+        return {"ok": True}
+    start = out.find("{")
+    try:
+        shown = json.loads(out[start:]) if start >= 0 else None
+    except json.JSONDecodeError:
+        shown = None
+    if not isinstance(shown, dict) or not isinstance(shown.get("task"), dict):
+        raise BoardError(f"{tool}: hermes kanban returned no task record: {tail}")
+    return _as_tool_show(shown)
+
+
+def _as_tool_show(shown: Dict[str, Any]) -> Dict[str, Any]:
+    """The ``kanban_show`` contract from the CLI's ``show --json`` record.
+
+    The CLI's task record carries no ``current_run_id``. A task's current run is the one run still
+    ``running``: a claim creates it that way and every exit (complete, fail, stale reclaim) closes
+    it, so rebuild the pointer from that, and from nothing when the record disagrees.
+    """
+    task = dict(shown["task"])
+    runs = [dict(r) for r in shown.get("runs") or [] if isinstance(r, dict)]
+    live = [r.get("id") for r in runs if r.get("status") == "running"]
+    task["current_run_id"] = live[0] if len(live) == 1 else None
+    return {"task": task, "runs": runs, "comments": shown.get("comments") or []}
+
+
 def _kanban(tool: str, args: Dict[str, Any]) -> Dict[str, Any]:
-    """Call a Hermes kanban tool through the public ``ctx.dispatch_tool`` surface."""
-    if _ctx is None:
-        raise BoardError("plugin not registered")
-    data = _load_tool_json(_ctx.dispatch_tool(tool, args))
-    if "error" in data and str(data["error"]).startswith("Unknown tool"):
-        # One-shot CLI processes may not have discovered the built-in tools yet; the public
-        # ``tools.registry.discover_builtin_tools`` registers them (kanban_* included).
-        try:
-            from tools.registry import discover_builtin_tools
-            discover_builtin_tools()
-        except Exception as exc:  # pragma: no cover - depends on host install
-            raise BoardError(f"{tool} unavailable: {exc}") from None
-        data = _load_tool_json(_ctx.dispatch_tool(tool, args))
+    """One board operation through the public ``hermes kanban`` CLI."""
+    if _services is None:
+        raise BoardError("plugin not active")
+    data = _load_tool_json(_board_call(tool, args))
     if "error" in data:
         raise BoardError(f"{tool}: {data['error']}")
     return data
@@ -836,17 +937,16 @@ def _hermes_root() -> Path:
     """Root Hermes home (``<root>`` even when a profile sets ``HERMES_HOME=<root>/profiles/<n>``).
 
     Root, not profile: the claim hook fires in the dispatcher's profile and the completion hook in
-    the worker's, so the ledger + run bindings must be one directory both resolve.
+    the worker's, so the ledger + run bindings must be one directory both resolve. The serving
+    profile's home comes from ``services.profile_home``; a private copy that no activation bound
+    (a dashboard host) falls back to the process home.
     """
-    try:
-        from hermes_constants import get_default_hermes_root
-        return Path(get_default_hermes_root())
-    except Exception:
+    if _services is not None:
+        home = Path(_services.profile_home)
+    else:
         raw = (os.environ.get("HERMES_HOME") or "").strip()
-        if not raw:
-            return Path.home() / ".hermes"
-        home = Path(os.path.expanduser(raw))
-        return home.parent.parent if home.parent.name == "profiles" else home
+        home = Path(os.path.expanduser(raw)) if raw else Path.home() / ".hermes"
+    return home.parent.parent if home.parent.name == "profiles" else home
 
 
 def _epoch_data_dir(settings: Optional[Dict[str, Any]] = None) -> Path:
@@ -1499,43 +1599,37 @@ def _job_id(kind: str, task_id: str, board: Optional[str], run_id: Any) -> str:
     return f"{kind}:{board or '-'}:{task_id}:{run_id}"
 
 
-def _outbox_update(fn) -> bool:
-    """Apply *fn* to the outbox dict under a cross-process transaction when possible.
+# ``_file_lock`` locks a path through its sibling ``.<name>.lock``: the lockfile on disk is
+# ``<data_dir>/.hermes-outbox.lock``, and this name itself is never created.
+OUTBOX_LOCK_FILE = "hermes-outbox"
 
-    Hermes ``PluginState.get``/``set`` each lock individually; a get→mutate→set RMW across
-    processes can lose an enqueue or double-claim a lease. When ``ctx.state.path`` is set we hold
-    the same sibling lockfile Hermes uses and rewrite ``outbox`` in one critical section without
-    calling get/set (which would drop the lock between ops).
+
+def _outbox_update(fn) -> bool:
+    """Apply *fn* to the outbox dict under a cross-process lock held across the whole
+    read-modify-write.
+
+    ``services.state`` locks each ``get`` and ``set`` on its own; a get→mutate→set across
+    processes could then lose an enqueue or double-claim a lease. Every Epoch process serving
+    this profile takes the same plugin-owned lockfile first (``services.data_dir`` is
+    profile-scoped, like the state store) and releases it only after the write, without ever
+    calling get/set unlocked.
     """
-    if _ctx is None:
+    global _data_dir_writable
+    if _services is None:
         return False
     try:
-        state = _ctx.state
-        update = getattr(state, "update", None)
-        if callable(update):
-            def mutator(current):
-                box = current if isinstance(current, dict) else {}
-                fn(box)
-                return box
-            update(OUTBOX_KEY, mutator, default={})
-            return True
-        path = getattr(state, "path", None)
-        if path is not None:
-            path = Path(path)
-            with _outbox_lock:
-                with _file_lock(path):
-                    data = _read_json_file(path)
-                    box = data.get(OUTBOX_KEY) if isinstance(data.get(OUTBOX_KEY), dict) else {}
-                    fn(box)
-                    data[OUTBOX_KEY] = box
-                    _write_json_file(path, data)
-            return True
+        services = _services
+        if _data_dir_writable is None:  # the host's answer for this activation's data directory
+            _data_dir_writable = services.policy.check_write(str(services.data_dir)) is None
+        if not _data_dir_writable:
+            logger.warning("epoch: the host refused writes to the plugin data dir; the outbox was not changed")
+            return False
         with _outbox_lock:
-            box = state.get(OUTBOX_KEY, None) or {}
-            if not isinstance(box, dict):
-                box = {}
-            fn(box)
-            state.set(OUTBOX_KEY, box)
+            with _file_lock(Path(services.data_dir) / OUTBOX_LOCK_FILE):
+                box = services.state.get(OUTBOX_KEY, None)
+                box = box if isinstance(box, dict) else {}
+                fn(box)
+                services.state.set(OUTBOX_KEY, box)
         return True
     except Exception as exc:
         # The change did not reach disk. Callers that need it durable (the start claim) must not
@@ -1753,7 +1847,7 @@ def replay_outbox() -> List[threading.Thread]:
     one-shot CLI that hard-exited mid-estimate). Jobs owned by a live process are left alone.
     """
     started: List[threading.Thread] = []
-    if _ctx is None:
+    if _services is None:
         return started
     now = time.time()
     picked: List[Dict[str, Any]] = []
@@ -1927,7 +2021,7 @@ def reconcile_missed_actuals(settings: Optional[Dict[str, Any]] = None,
 
 def _maybe_reconcile(force: bool = False) -> Optional[threading.Thread]:
     """Run one reconcile pass in the background, at most once per interval."""
-    global _reconcile_last
+    global _reconcile_last, _reconcile_thread
     now = time.time()
     with _reconcile_lock:
         if not force and now - _reconcile_last < RECONCILE_INTERVAL_SECONDS:
@@ -1937,6 +2031,8 @@ def _maybe_reconcile(force: bool = False) -> Optional[threading.Thread]:
     run_context = contextvars.copy_context()
 
     def run() -> None:
+        if _services is None:  # unloaded before this pass got going: it has no profile now
+            return
         try:
             reconcile_missed_actuals(settings)
         except Exception:
@@ -1944,29 +2040,33 @@ def _maybe_reconcile(force: bool = False) -> Optional[threading.Thread]:
 
     thread = threading.Thread(target=run_context.run, args=(run,),
                               name="epoch-reconcile", daemon=True)
+    _reconcile_thread = thread
     thread.start()
     return thread
 
 
-def _on_claimed(task_id: str = "", board: Optional[str] = None, run_id: Any = None, **_: Any) -> None:
+@plugin.on(kanban.task.claimed)
+def _on_claimed(ctx: HookContext, event: TaskClaimed) -> None:
     try:
-        if task_id:
-            _enqueue("claimed", task_id, board, run_id)
+        if event.task_id:
+            _enqueue("claimed", event.task_id, event.board, event.run_id)
             _maybe_reconcile()
     except Exception:
-        logger.debug("epoch: claimed hook failed for %s", task_id, exc_info=True)
+        logger.debug("epoch: claimed hook failed for %s", event.task_id, exc_info=True)
 
 
-def _on_completed(task_id: str = "", board: Optional[str] = None, run_id: Any = None, **_: Any) -> None:
+@plugin.on(kanban.task.completed)
+def _on_completed(ctx: HookContext, event: TaskCompleted) -> None:
     try:
-        if task_id and _cfg("record_actuals"):
-            _enqueue("completed", task_id, board, run_id)
+        if event.task_id and _cfg("record_actuals"):
+            _enqueue("completed", event.task_id, event.board, event.run_id)
         _maybe_replay()
     except Exception:
-        logger.debug("epoch: completed hook failed for %s", task_id, exc_info=True)
+        logger.debug("epoch: completed hook failed for %s", event.task_id, exc_info=True)
 
 
-def _on_dispatch_tick(**_: Any) -> None:
+@plugin.on(kanban.dispatch.tick)
+def _on_dispatch_tick(ctx: HookContext, event: DispatchTick) -> None:
     """Use Hermes' idle dispatcher ticks to revisit completions missed by another profile."""
     try:
         _maybe_reconcile()
@@ -1996,17 +2096,13 @@ _LOCAL_PLATFORMS = frozenset({"", "cli", "local", "tui", "desktop", "acp"})
 _GLOBAL_VALUE_FLAGS = frozenset({"--format"})
 
 
-def _session_platform() -> str:
-    try:
-        from gateway.session_context import get_session_env
-        plat = get_session_env("HERMES_SESSION_PLATFORM", "") or ""
-    except Exception:
-        plat = os.environ.get("HERMES_SESSION_PLATFORM") or ""
-    return str(os.environ.get("HERMES_PLATFORM") or plat or "").strip().lower()
+def _on_gateway(platform: str) -> bool:
+    """Whether the command arrived from a messaging platform rather than a local surface.
 
-
-def _on_gateway() -> bool:
-    return _session_platform() not in _LOCAL_PLATFORMS
+    ``platform`` is the surface that submitted the command (``CommandContext.platform``): a local
+    client names itself (``cli``, ``tui``, …); a messaging platform arrives under its own name.
+    """
+    return str(platform or "").strip().lower() not in _LOCAL_PLATFORMS
 
 
 def _subcommand(args: List[str]) -> Tuple[Optional[str], Optional[str]]:
@@ -2026,7 +2122,8 @@ def _subcommand(args: List[str]) -> Tuple[Optional[str], Optional[str]]:
     return (words[0] if words else None), (words[1] if len(words) > 1 else None)
 
 
-def _slash_refusal(args: List[str]) -> Optional[str]:
+def _slash_refusal(args: List[str], platform: str = "") -> Optional[str]:
+    """Why ``/epoch args`` must not run from *platform*, or ``None`` when it may."""
     cmd, sub = _subcommand(args)
     if cmd is None:
         return None
@@ -2038,10 +2135,10 @@ def _slash_refusal(args: List[str]) -> Optional[str]:
         allowed = ", ".join(sorted(_SLASH_READONLY_SUBS[cmd]))
         return (f"/epoch {cmd} {sub or ''}".rstrip() + f" is not available from Hermes (only {cmd} "
                 f"{allowed}); run `epoch {cmd} …` in a terminal. Plugin runs force telemetry off.")
-    if cmd in _SLASH_WRITE and _on_gateway() and not _cfg("allow_write_slash_on_gateway"):
+    if cmd in _SLASH_WRITE and _on_gateway(platform) and not _cfg("allow_write_slash_on_gateway"):
         return (f"/epoch {cmd} writes the local Epoch ledger and is disabled on gateway platforms. "
                 "Run it from the Hermes CLI, or set allow_write_slash_on_gateway: true.")
-    if (cmd not in _SLASH_WRITE and cmd not in _SLASH_PURE and _on_gateway()
+    if (cmd not in _SLASH_WRITE and cmd not in _SLASH_PURE and _on_gateway(platform)
             and not _cfg("allow_ledger_read_on_gateway")):
         return (f"/epoch {cmd} reads the local Epoch ledger (task text from every profile) and is "
                 "disabled on gateway platforms. Run it from the Hermes CLI, or set "
@@ -2049,7 +2146,8 @@ def _slash_refusal(args: List[str]) -> Optional[str]:
     return None
 
 
-def _slash(raw_args: str) -> str:
+def _slash(raw_args: str, platform: str = "") -> str:
+    """Run ``/epoch`` for a command submitted from *platform* (a local surface when empty)."""
     try:
         args = _split_command(raw_args or "")
     except ValueError as exc:
@@ -2059,7 +2157,7 @@ def _slash(raw_args: str) -> str:
                 "--optimistic 2 --most-likely 4 --pessimistic 10\n" + PANE_SETUP)
     if args == ["status"]:
         return PANE_SETUP
-    refusal = _slash_refusal(args)
+    refusal = _slash_refusal(args, platform)
     if refusal:
         return refusal
     res = run_epoch(args)
@@ -2078,49 +2176,11 @@ def _slash(raw_args: str) -> str:
     return out
 
 
-ESTIMATE_SCHEMA = {
-    "name": "epoch_estimate",
-    "description": "Calibrated time estimate for a task via Epoch. Give all three of optimistic/most_likely/pessimistic hours (0 < o <= m <= p) for a P50/P90 Monte Carlo range; they override any 'epoch:' hint in title/body. Otherwise Epoch uses a hint from the title/body, then reference-class forecasting.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "title": {"type": "string", "description": "Short task title. An 'epoch: 2/4/10h' hint here is used when no hours are given."},
-            "body": {"type": "string", "description": "Optional task description. An 'epoch: 2/4/10h' hint here is used when the title has none."},
-            "optimistic": {"type": "number", "description": "hours", "exclusiveMinimum": 0},
-            "most_likely": {"type": "number", "description": "hours", "exclusiveMinimum": 0},
-            "pessimistic": {"type": "number", "description": "hours", "exclusiveMinimum": 0},
-        },
-        "required": ["title"],
-    },
-}
-
 _TRIPLE = ("optimistic", "most_likely", "pessimistic")
-
-SHOW_SCHEMA = {
-    "name": "epoch_show",
-    "description": "Ask the enabled Epoch Desktop page to open a chart view and optionally focus a Kanban card; the page must be open and enabled.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "view": {"type": "string", "enum": list(PANE_VIEWS),
-                     "description": "bars: Distribution; cdf: Chance done by; dots: 50 dots."},
-            "item_id": {"type": "string", "minLength": 1, "maxLength": 80,
-                        "pattern": "^[A-Za-z0-9_.:-]+$", "description": "Optional Kanban card id."},
-        },
-        "required": ["view"],
-        "additionalProperties": False,
-    },
-}
-
-
-def _show(args: Dict[str, Any], **_: Any) -> str:
-    if not _valid_view(args):
-        return ("Error: view must be bars, cdf or dots; optional item_id must contain 1–80 "
-                "letters, digits, underscores, dots, colons or hyphens; no extra arguments.")
-    sent = _broadcast_pane_event("view.set", dict(args))
-    item = f" for card {args['item_id']}" if "item_id" in args else ""
-    return (f"Asked Desktop to show {args['view']}{item}; the Epoch page must be open and enabled."
-            + ("" if sent else " Desktop event bridge unavailable; request was not delivered."))
+# One optional three-point hour value: a positive number when given.
+_Hours = Annotated[Optional[float], Field(gt=0, description="hours")]
+_ItemId = Annotated[Optional[str], Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_.:-]+$",
+                                         description="Optional Kanban card id.")]
 
 
 def _tool(args: Dict[str, Any], **_: Any) -> str:
@@ -2142,18 +2202,62 @@ def _tool(args: Dict[str, Any], **_: Any) -> str:
     return json.dumps(out)
 
 
-def register(ctx) -> None:
-    global _ctx, _atexit_registered
-    _ctx = ctx
-    ctx.register_hook("kanban_task_claimed", _on_claimed)
-    ctx.register_hook("kanban_task_completed", _on_completed)
-    ctx.register_hook("on_kanban_dispatch_tick", _on_dispatch_tick)
-    ctx.register_command("epoch", handler=_slash, description="Run Epoch time-estimation CLI.",
-                         args_hint="<subcommand> [flags]")
-    ctx.register_tool(name="epoch_estimate", toolset="epoch", schema=ESTIMATE_SCHEMA, handler=_tool,
-                      description=ESTIMATE_SCHEMA["description"], emoji="⏱")
-    ctx.register_tool(name="epoch_show", toolset="epoch", schema=SHOW_SCHEMA, handler=_show,
-                      description=SHOW_SCHEMA["description"], emoji="⏱")
+def _show(args: Dict[str, Any], **_: Any) -> str:
+    if not _valid_view(args):
+        return ("Error: view must be bars, cdf or dots; optional item_id must contain 1–80 "
+                "letters, digits, underscores, dots, colons or hyphens; no extra arguments.")
+    sent = _broadcast_pane_event("view.set", dict(args))
+    item = f" for card {args['item_id']}" if "item_id" in args else ""
+    return (f"Asked Desktop to show {args['view']}{item}; the Epoch page must be open and enabled."
+            + ("" if sent else " Desktop event bridge unavailable; request was not delivered."))
+
+
+@plugin.tool(toolset="epoch", emoji="⏱", summary="Calibrated P50/P90 time estimate for a task")
+def epoch_estimate(
+    ctx: ToolCall,
+    title: Annotated[str, Field(description="Short task title. An 'epoch: 2/4/10h' hint here is used when no hours are given.")],
+    body: Annotated[str, Field(description="Optional task description. An 'epoch: 2/4/10h' hint here is used when the title has none.")] = "",
+    optimistic: _Hours = None,
+    most_likely: _Hours = None,
+    pessimistic: _Hours = None,
+) -> str:
+    """Calibrated time estimate for a task via Epoch. Give all three of optimistic/most_likely/pessimistic hours (0 < o <= m <= p) for a P50/P90 Monte Carlo range; they override any 'epoch:' hint in title/body. Otherwise Epoch uses a hint from the title/body, then reference-class forecasting."""
+    return _tool({"title": title, "body": body, "optimistic": optimistic,
+                  "most_likely": most_likely, "pessimistic": pessimistic})
+
+
+@plugin.tool(toolset="epoch", emoji="⏱", summary="Open a chart in the Epoch Desktop page")
+def epoch_show(
+    ctx: ToolCall,
+    view: Annotated[_View, Field(description="bars: Distribution; cdf: Chance done by; dots: 50 dots.")],
+    item_id: _ItemId = None,
+) -> str:
+    """Ask the enabled Epoch Desktop page to open a chart view and optionally focus a Kanban card; the page must be open and enabled."""
+    return _show({"view": view, **({"item_id": item_id} if item_id is not None else {})})
+
+
+def _declared(name: str) -> Dict[str, Any]:
+    """One declared tool's published schema, in the shape ``register_tool(schema=...)`` used to take."""
+    tool = next(item for item in plugin.tools if item.name == name)
+    return {"name": tool.name, **tool.schema}
+
+
+ESTIMATE_SCHEMA = _declared("epoch_estimate")
+SHOW_SCHEMA = _declared("epoch_show")
+
+
+@plugin.command("epoch", description="Run Epoch time-estimation CLI.", args_hint="<subcommand> [flags]")
+def epoch(ctx: CommandContext, raw_args: str) -> str:
+    """``/epoch <subcommand> [flags]``: run one Epoch CLI subcommand, with the gateway gates."""
+    return _slash(raw_args, ctx.platform)
+
+
+@plugin.setup
+def _setup(ctx: SetupContext) -> None:
+    """Bind this activation (services, the board bridge's launcher), then replay unfinished work."""
+    global _services, _launcher, _data_dir_writable, _atexit_registered
+    ctx.on_cleanup(_release)  # first, so a later step that fails still releases what was bound
+    _services, _launcher, _data_dir_writable = ctx.services, _find_hermes(), None
     if not _atexit_registered:
         atexit.register(_atexit_wait)
         _atexit_registered = True
@@ -2165,3 +2269,21 @@ def register(ctx) -> None:
         _maybe_reconcile(force=True)
     except Exception:
         logger.debug("epoch: reconcile start failed", exc_info=True)
+
+
+UNLOAD_JOIN_SECONDS = 5.0
+
+
+def _release() -> None:
+    """On unload, stop new work here; in-flight jobs fail on the released services and replay on
+    the next load (the exit-time wait is ``atexit``-registered, as it always was). The last
+    reconcile pass is joined briefly: it is short, and it must not outlive the profile's files."""
+    global _services, _launcher, _reconcile_thread
+    with _inflight_lock:
+        busy = bool(_inflight)
+    _services, _launcher = None, None
+    thread, _reconcile_thread = _reconcile_thread, None
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(UNLOAD_JOIN_SECONDS)
+    if busy:
+        logger.info("epoch: unloaded with jobs in flight; they resume on next load")
