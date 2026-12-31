@@ -18,7 +18,7 @@ P50/P90 estimates on your Hermes Kanban board, calibrated against the actuals yo
 
 > **Host dependency (Catalog Rule 9).** The Desktop backend uses Hermes' internal
 > `kanban_db_boards`, `kanban_db` and `kanban_db_connect` modules to discover active
-> boards and read card titles and bodies through SQLite in read-only mode. Reads work
+> boards and read card titles, bodies and run start times through SQLite in read-only mode. Reads work
 > before tool discovery and leave card status and events untouched. The picker shows
 > up to 200 open cards, displays the total when more are available, and reports read
 > failures with Retry. The hooks use the public `ctx.dispatch_tool` API for
@@ -87,19 +87,35 @@ Events contain only refresh signals or bounded view/card ids; they carry no task
 Check that Epoch is on in Desktop Capabilities -> Plugins; enabling the pane is the one step a person does, then the agent can open it with `epoch_show`.
 `/epoch status` repeats this guidance without claiming a Desktop listener is connected; older Hermes builds without the event bridge keep the estimation tools working.
 
-Hermes Desktop gets an **Epoch** page (sidebar: Epoch). The header names the page; the card picker and
-Refresh sit on the right. Pick an open Kanban card with an `epoch: o/m/p` hint and the page reads:
+Hermes Desktop gets an **Epoch** page (sidebar: Epoch). The header names the page; a **Card | Queue Rollup**
+switch, the picker and Refresh sit on the right. Pick an open Kanban card with an `epoch: o/m/p` hint and the page reads:
 
 - **The forecast.** "Likely done in 2.5 days. 9 in 10 runs finish within 3.9 days." Beside it, the
   **spread ribbon** draws that sentence: each tick is 2% of the simulated runs, and the band is cut at
   P10, P50, P90 and P95, so the share of runs in each stretch can be seen. Hover a stretch for its range.
+- **The NOW line, for a card that is running.** The backend reads the current run's start time (read-only)
+  and returns `elapsed_hours`; the page draws a red **NOW** marker on the chart and, under the headline, what
+  is left of the forecast from here: "Running 1.6d so far · likely 1.1d left · 9 in 10 finish within 2.4d more".
+  That is the same histogram conditioned on `T > elapsed`, with the survival share read off the bin the card
+  is in. Past every simulated run it says so instead of a number: "Running 12.5d — past all simulated runs
+  (+8.9d past P95); inspect blockers or re-estimate." The elapsed time is read when the page refreshes.
+- **The deadline cursor: "will we hit deadline X?"** Click or drag on the chart, or tab to it and step with
+  the arrow keys (Shift steps further, Home and End jump to the edges, Escape or the Clear button clears it).
+  The readout is the histogram's CDF at that point, computed on the page with no extra request:
+  "By 3.0d: 68% chance done · 32% overrun risk". The side past the deadline is tinted. The cursor is a
+  `role="slider"` with its value, minimum and maximum exposed, and a keyboard step is always a whole number
+  in the display unit, so what a screen reader reads is what the readout shows.
 - **Percentile tiles with a comparison.** P50 shows how far the live estimate has moved from the one
   posted on claim; P90 shows how many recorded runs finished within their own P90. With neither, a tile
   says how to read its percentile.
 - **The chart**, in the height that is left: a histogram, a "chance done by" curve or 50 equally likely
-  outcomes. Chart settings (colour, bar style, markers, shading, units) open from the button on the
-  chart and stay with you.
-- **Risks and estimate-vs-actual** from your ledger.
+  outcomes, all carrying the NOW marker and the deadline cursor. Chart settings (colour, bar style, markers,
+  shading, units) open from the button on the chart and stay with you.
+- **Risks and estimate-vs-actual** from your ledger. Estimate-vs-actual opens with a one-line **calibration
+  diagnosis** in plain English, read-only from the ledger: "Past 8 runs took 1.26× your likely estimate (5/6
+  inside P90) — Queue Rollup applies a 1.26× correction", or "Collecting baseline (2/3 runs recorded) — 1.00×
+  correction". The correction is the median actual/P50 ratio once three matched pairs exist, clamped to
+  Epoch's own [0.1, 3.0] at two decimals; before that it is neutral.
 
 Cards that already have an estimate show a `P50 · P90` badge on the board.
 
@@ -113,10 +129,35 @@ forecast runs, placeholders hold the shape of the loaded page.
 
 ![Epoch Desktop pane, empty](docs/desktop-empty.png)
 
-The renders use sample data: invented cards and a forecast the Epoch CLI produced with a fixed seed
-(design notes and measured contrast: [`docs/DESIGN-PREFLIGHT.md`](docs/DESIGN-PREFLIGHT.md)). Viewing a
-chart never writes the ledger: each forecast runs in a throwaway data dir with a fixed seed, so the same
-hint always draws the same chart. The full spread needs Epoch 0.8 or later; older Epochs show the
+**Queue Rollup** answers the board-level question: pick a board and 1 to 8 parallel workers, and the page
+reads "6 hinted cards finish in 6.0 days (P50) · 8.5 days (P90) with 2 workers". The backend's read-only
+`GET /rollup` runs a seeded Monte Carlo (3,000 trials, seed 42) over the board's open hinted cards in Kanban
+priority order (`priority DESC, created_at ASC`): each card's PERT Beta draw (`alpha = 1 + 4(m-o)/(p-o)`,
+`beta = 1 + 4(p-m)/(p-o)`), scaled by the ledger's correction, handed in turn to the worker that frees up
+first. A running card is conditioned on the time it has already spent; a card that has reached its
+pessimistic bound has its hint's own span replayed from now, a stated guess, never a zero. Unhinted cards are
+counted and named, never simulated as zero-hour work ("2 cards have no hint · not counted"), and a board is
+capped at 200 cards with the true total shown. **Top schedule-risk drivers** ranks the cards by their share of
+the makespan's variance (`Cov(T_i, M) / Var(M)`, clamped at zero and normalized; exact for one worker), and
+clicking one opens that card in Card mode. The same chart carries the deadline cursor, and the whole request
+answers in about 35 ms for a 20-card board (measured through the endpoint, any worker count).
+
+Epoch's own `monte-carlo-schedule` samples a **triangular** distribution and applies no correction; the
+single-card chart shows exactly that run. Queue Rollup uses the PERT Beta and the ledger's correction
+described above, so the two charts differ in shape on purpose.
+
+![Epoch Desktop pane, Queue Rollup, dark](docs/desktop-rollup-dark.png)
+
+**A card with no hint is never a dead end.** Pick one and the page offers a hint to paste onto the card: once
+three or more finished runs are in the ledger, a **reference-class estimate** (the P25, P50 and P90 of what
+those runs actually took, labelled "from N completed runs", a starting point rather than a forecast); until
+then a starter template. Either chip has a Copy button that works from the keyboard and says "Copied".
+
+The renders use sample data: invented cards, a forecast the Epoch CLI produced with a fixed seed, and a
+queue rollup the plugin's own simulation produced for those cards (design notes and measured contrast:
+[`docs/DESIGN-PREFLIGHT.md`](docs/DESIGN-PREFLIGHT.md)). Viewing a chart never writes the ledger: each
+forecast runs in a throwaway data dir with a fixed seed, so the same hint always draws the same chart, and
+the rollup only reads. The full spread needs Epoch 0.8 or later; older Epochs show the
 percentiles only. The page carries its own typefaces (Chakra Petch for the wordmark and numbers, a mono
 for units and axes); see [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
 
@@ -154,8 +195,11 @@ plugin, ledger and Epoch CLI stay on the Hermes host.
 - **Hermes Kanban access.** Hooks use public `ctx.dispatch_tool` calls for `kanban_show` and
   `kanban_comment`. Background threads run under `contextvars.copy_context()`, so the event's
   profile settings and state follow the job. The Desktop page uses Hermes' internal Kanban modules
-  to read multiple boards through read-only SQLite, including on a cold start before tool discovery.
-  `hermes plugins validate` passes with 0 errors and 1 documented Catalog Rule 9 warning.
+  to read multiple boards through read-only SQLite, including on a cold start before tool discovery;
+  the queue rollup and the run start times behind the NOW line go through the same read-only
+  connections (SQLite itself rejects a write through them), and the calibration and reference-class
+  reads only read the ledger. `hermes plugins validate` passes with 0 errors and 1 documented
+  Catalog Rule 9 warning.
 
 ## Demo
 

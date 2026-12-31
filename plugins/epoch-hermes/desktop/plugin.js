@@ -4,6 +4,12 @@
 // Two typefaces ship inside this file as WOFF2 subsets (scripts/desktop_fonts.py keeps them in step
 // with desktop/fonts/): Chakra Petch, the Epoch wordmark face, on the wordmark, the headline numbers
 // and the percentiles; a mono on units, axes and labels.
+//
+// The page answers two questions. Card mode reads one card's forecast, marks where the card is now
+// (the NOW line) and what is left of the forecast from here. Queue Rollup reads a whole board
+// through 1..8 parallel workers and ranks the cards that drive its schedule. Both charts carry a
+// deadline cursor: click or drag, or step it with the keyboard, and the page says the chance of
+// being done by then. All of that math is pure and lives in the `pure` export.
 import * as sdk from '@hermes/plugin-sdk'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
@@ -15,6 +21,10 @@ const DEFAULTS = { view: 'bars', colour: 'accent', custom: '#e0a030', shape: 'so
 const HEX = /^#[0-9a-f]{6}$/i
 const VIEWS = ['bars', 'cdf', 'dots']
 const HINT = 'epoch: 2/4/10h'
+const MAX_WORKERS = 8
+// Epoch withholds a correction factor until this many matched estimate/actual pairs exist.
+const CALIBRATION_MIN_RUNS = 3
+const ROLL_DEFAULTS = { mode: 'card', board: 'default', workers: 1 }
 const EPOCH_FIX = 'Check the plugin\'s epoch_command setting: it must point at Epoch 0.8 or later, and Node 22 or newer must be installed.'
 
 function validPaneEvent(name, p) {
@@ -68,8 +78,8 @@ ${FONT_CSS}
 .ep-btn:hover{background:var(--ui-control-hover-background)}
 .ep-count{font:400 11.5px/1.4 var(--ep-mono);color:var(--ui-text-secondary);white-space:nowrap}
 .ep-main{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
-.ep-body{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(240px,1fr) auto;
-  gap:14px 16px;padding:18px 24px 22px}
+.ep-body{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(240px,1fr) minmax(150px,29%);
+  gap:12px 16px;padding:16px 24px 20px}
 .ep-body.one{grid-template-rows:minmax(0,1fr)}
 .ep-main.is-busy>.ep-body{opacity:.72;transition:opacity .15s}
 .ep-set{display:flex;flex-direction:column;gap:14px}
@@ -78,7 +88,7 @@ ${FONT_CSS}
 .ep-eyebrow::before{content:'';flex:none;width:16px;height:2px;background:var(--ep-hue)}
 .ep-eyebrow span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ep-hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:14px 28px;align-items:end;min-width:0}
-.ep-lead h2{font-size:21px;line-height:1.3;margin:8px 0 6px;font-weight:600;letter-spacing:-.01em;text-wrap:balance}
+.ep-lead h2{font-size:21px;line-height:1.3;margin:8px 0 4px;font-weight:600;letter-spacing:-.01em;text-wrap:balance}
 .ep-lead h2 b{font:700 23px/1 var(--ep-display);color:var(--ep-hue)}
 .ep-meta{margin:0;font:400 12px/1.5 var(--ep-mono);color:var(--ui-text-secondary)}
 .ep-ribbon{position:relative;min-width:0}
@@ -88,7 +98,7 @@ ${FONT_CSS}
 .ep-tip{position:absolute;pointer-events:none;background:var(--ui-bg-elevated);color:var(--ui-text-primary);border:1px solid var(--ui-stroke-secondary);border-radius:7px;
   padding:6px 9px;font:12px/1.4 var(--ep-mono);white-space:nowrap;box-shadow:0 6px 18px -6px rgba(0,0,0,.4);transform:translate(-50%,-115%);z-index:2}
 .ep-q{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border:1px solid var(--ui-stroke-tertiary);border-radius:var(--ep-r);overflow:hidden;background:var(--ui-bg-card)}
-.ep-q div{display:flex;flex-direction:column;gap:3px;padding:10px 14px 11px;border-right:1px solid var(--ui-stroke-tertiary);min-width:0}
+.ep-q div{display:flex;flex-direction:column;gap:2px;padding:9px 14px 10px;border-right:1px solid var(--ui-stroke-tertiary);min-width:0}
 .ep-q div:last-child{border-right:0}
 .ep-q small{font:600 10.5px/1 var(--ep-mono);letter-spacing:.08em;color:var(--ui-text-secondary)}
 .ep-q .v{font:700 22px/1.1 var(--ep-display);font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -119,6 +129,7 @@ ${FONT_CSS}
 .ep-foot{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px 14px;margin-top:6px;font-size:11.5px;color:var(--ui-text-secondary);flex:none}
 .ep-foot,.ep-risk,.ep-cal{font-family:var(--ep-mono);font-size:11.5px}
 .ep-duo{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;min-height:0}
+.ep-duo>.ep-card{overflow:hidden}
 .ep-list{overflow:auto;min-height:0;display:flex;flex-direction:column;gap:10px}
 .ep-risk{margin:0;padding:0;list-style:none}
 .ep-risk li{display:grid;grid-template-columns:44px minmax(0,1fr);gap:10px;align-items:start;font-size:12.5px}
@@ -165,7 +176,42 @@ ${FONT_CSS}
   background:color-mix(in oklab,var(--ep-hue) 16%,transparent);color:var(--ep-hue);border:1px solid color-mix(in oklab,var(--ep-hue) 40%,var(--ui-stroke-tertiary))}
 .ep-spark{display:block;width:100%;height:26px}
 .ep :is(button,select,input):focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
-@container (max-width:860px){.ep-hero,.ep-duo{grid-template-columns:minmax(0,1fr)}.ep-body{grid-template-rows:auto auto minmax(240px,1fr) auto}.ep-desc{display:none}}
+.ep-mode{flex:none}
+.ep-burn{display:flex;flex-wrap:wrap;align-items:center;gap:3px 7px;margin:4px 0 0;font:400 12.5px/1.35 var(--ep-mono);color:var(--ui-text-primary)}
+.ep-burn b{font-weight:600}
+.ep-nowchip{font:700 10px/1 var(--ep-mono);letter-spacing:.1em;padding:3px 6px;border-radius:4px;background:var(--ui-red);color:var(--ui-bg-primary)}
+.ep-chart text.now{fill:var(--ep-red-text);font-weight:600}
+.ep-chart .ep-deadline{stroke:var(--ui-text-primary)}
+.ep-chart .ep-under-overrun{fill:color-mix(in srgb,var(--ui-red) 8%,transparent)}
+.ep-cursor-hit{position:absolute;pointer-events:none;border-radius:6px}
+.ep-cursor-hit:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
+.ep-pill{display:inline-flex;align-items:stretch;height:24px;border-radius:12px;overflow:hidden;border:1px solid var(--ui-stroke-secondary);
+  font:600 11.5px/1 var(--ep-mono);white-space:nowrap}
+.ep-pill span{display:inline-flex;align-items:center;padding:0 9px;color:var(--ui-text-primary)}
+.ep-pill .ontime{background:color-mix(in oklab,var(--ui-accent) 22%,transparent)}
+.ep-pill .risk{background:color-mix(in srgb,var(--ui-red) 22%,transparent)}
+.ep-pill.off span{background:transparent;color:var(--ui-text-secondary)}
+.ep-chip--warn{color:var(--ui-text-primary);border-color:color-mix(in srgb,var(--ui-red) 55%,var(--ui-stroke-secondary));
+  background:color-mix(in srgb,var(--ui-red) 10%,transparent)}
+.ep-drivers{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:2px}
+.ep-driver{width:100%;display:grid;grid-template-columns:44px minmax(0,1fr) auto;grid-template-rows:auto auto;column-gap:10px;row-gap:2px;align-items:baseline;
+  text-align:left;border:0;background:transparent;color:inherit;font:inherit;padding:3px 8px;border-radius:7px;cursor:pointer}
+.ep-driver:hover{background:var(--ui-control-hover-background)}
+.ep-driver-pct{grid-row:1 / span 2;align-self:center;font:700 15px/1 var(--ep-display);color:var(--ep-hue);text-align:right;font-variant-numeric:tabular-nums}
+.ep-driver-title{grid-column:2;grid-row:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;color:var(--ui-text-primary)}
+.ep-driver-range{grid-column:3;grid-row:1;font:400 11px/1.3 var(--ep-mono);color:var(--ui-text-secondary);white-space:nowrap}
+.ep-driver .ep-meter{grid-column:2;grid-row:2;margin-top:0;height:4px}
+.ep-calnote{margin:0 0 10px;font:400 12px/1.5 var(--ep-mono);color:var(--ui-text-primary)}
+.ep-calnote.up{color:var(--ep-red-text)}.ep-calnote.down{color:var(--ep-green-text)}
+.ep-chiprow{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:10px 0 0}
+.ep-hintcode--chip{margin:0;user-select:text}
+.ep-copied{font:600 11px/1 var(--ep-mono);color:var(--ep-green-text)}
+.ep-hintpanel h2{font-size:19px;line-height:1.3;margin:8px 0 6px;font-weight:600;letter-spacing:-.01em}
+.ep-reflead{margin:14px 0 0;font-size:13px;color:var(--ui-text-secondary)}
+.ep-reflead b{color:var(--ui-text-primary)}
+.ep-workers{flex:0 1 auto;width:auto;min-width:0}
+.ep-meta .ep-chip{vertical-align:middle;margin-left:4px;position:relative;top:-1px}
+@container (max-width:860px){.ep-hero,.ep-duo{grid-template-columns:minmax(0,1fr)}.ep-body{grid-template-rows:auto auto minmax(240px,1fr) minmax(150px,29%)}.ep-desc{display:none}}
 @container (max-width:640px){.ep-body{padding:14px 16px}.ep-head{padding:10px 16px}.ep-q{grid-template-columns:repeat(2,minmax(0,1fr))}.ep-q div:nth-child(2n){border-right:0}
   .ep-tabs button{padding:4px 7px}.ep-lead h2{font-size:18px}.ep-lead h2 b{font-size:20px}}
 @media (prefers-reduced-motion:reduce){.ep *{transition:none!important;animation:none!important}}
@@ -188,6 +234,73 @@ function quantileFromBins(d, p, total) {
     c += n
   }
   return d.edges[d.edges.length - 1]
+}
+
+// Runs (in count units) that finish by x, linear inside the bin x falls in.
+function passedBy(d, x) {
+  let c = 0
+  for (let i = 0; i < d.counts.length; i++) {
+    const a = d.edges[i], b = d.edges[i + 1]
+    if (x < a) break
+    if (x >= b) { c += d.counts[i]; continue }
+    c += d.counts[i] * (b > a ? (x - a) / (b - a) : 1)
+    break
+  }
+  return c
+}
+
+// P(T <= target) read off the histogram: 0 at or before the first edge, 1 at or past the last,
+// linear inside a bin. This is what the deadline cursor asks, and it costs no request.
+function probabilityDoneBy(d, target) {
+  const total = d.counts.reduce((a, b) => a + b, 0)
+  if (!total || !(target > 0)) return 0
+  if (target >= d.edges[d.edges.length - 1]) return 1
+  if (target <= d.edges[0]) return 0
+  return Math.min(1, Math.max(0, passedBy(d, target) / total))
+}
+
+// What is left of a forecast once a card has run for elapsedHours: the same histogram conditioned
+// on T > e. S(e) is the share of runs still going; each remaining percentile solves
+// CDF(e + r) = CDF(e) + q * S(e). With nothing left to condition on, the result says so rather
+// than dividing by zero, so the page never shows NaN or Infinity.
+function conditionalRemaining(d, elapsedHours) {
+  const e = Math.max(0, Number(elapsedHours) || 0) / DAY_HOURS
+  const total = d.counts.reduce((a, b) => a + b, 0)
+  if (!(e > 0)) return { overrun: false, elapsed_days: 0, survival: 1, remaining_days: null, past_p50: false, past_p90: false }
+  const passed = passedBy(d, e)
+  if (!total || total - passed <= 0) {
+    return { overrun: true, elapsed_days: e, survival: 0, exceeded_p95_by: Math.max(0, e - quantileFromBins(d, 0.95, total)) }
+  }
+  const left = q => Math.max(0, quantileFromBins(d, (passed + q * (total - passed)) / total, total) - e)
+  return { overrun: false, elapsed_days: e, survival: (total - passed) / total, finished_by_now: passed / total,
+    remaining_days: { p50: left(0.5), p80: left(0.8), p90: left(0.9), p95: left(0.95) },
+    past_p50: e >= quantileFromBins(d, 0.5, total), past_p90: e >= quantileFromBins(d, 0.9, total) }
+}
+
+const hintNumber = v => (Number.isInteger(v) ? String(v) : String(Math.round(v * 100) / 100))
+const hintText = t => `epoch: ${hintNumber(t.optimistic)}/${hintNumber(t.most_likely)}/${hintNumber(t.pessimistic)}h`
+
+// One plain-English sentence on how recorded runs compare with their likely estimate. The
+// correction it names is the one Queue Rollup applies; the single-card chart draws Epoch's own run.
+function calibrationLine(c) {
+  if (!c || typeof c !== 'object') return null
+  const factor = Number(c.correction_factor).toFixed(2)
+  if (c.direction === 'collecting' || !(c.median_ratio > 0)) {
+    return { tone: '', text: `Collecting baseline (${c.matched_count || 0}/${CALIBRATION_MIN_RUNS} runs recorded) — ${factor}× correction` }
+  }
+  const rate = c.p90_valid_count > 0 ? ` (${c.p90_hit_count}/${c.p90_valid_count} inside P90)` : ''
+  const took = `Past ${c.matched_count} runs took ${Number(c.median_ratio).toFixed(2)}× your likely estimate${rate}`
+  if (c.direction === 'calibrated') return { tone: '', text: `${took} — estimates are calibrated, ${factor}× correction` }
+  return { tone: c.direction === 'tight' ? 'up' : 'down', text: `${took} — Queue Rollup applies a ${factor}× correction` }
+}
+
+function loadRoll(ctx) {
+  let saved = {}
+  try { saved = ctx.storage.get('rollup', {}) || {} } catch { saved = {} }
+  const workers = Number(saved.workers)
+  return { mode: saved.mode === 'queue' ? 'queue' : ROLL_DEFAULTS.mode,
+    board: typeof saved.board === 'string' && saved.board ? saved.board.slice(0, 60) : ROLL_DEFAULTS.board,
+    workers: Number.isInteger(workers) && workers >= 1 && workers <= MAX_WORKERS ? workers : ROLL_DEFAULTS.workers }
 }
 
 // The first round step at least `v`, so an axis ends on a whole unit.
@@ -330,13 +443,14 @@ function Ribbon({ f, s }) {
 
 // ---------------------------------------------------------------------------- chart
 
-function Chart({ f, s, title }) {
+function Chart({ f, s, title, scope = 'card', now = null, deadline = null, onDeadline }) {
   const box = useRef(null)
   const { w, h: boxH } = useBox(box)
   const [tip, setTip] = useState(null)
   const [pop, setPop] = useState(false)
   const panel = useRef(null)
   const toggle = useRef(null)
+  const dragging = useRef(false)
   useEffect(() => {
     if (!pop || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
     const down = e => { if (!panel.current?.contains(e.target) && !toggle.current?.contains(e.target)) setPop(false) }
@@ -354,6 +468,42 @@ function Chart({ f, s, title }) {
   const ih = Math.max(90, H - T - B)
   const lo = Math.floor(d.edges[0]), hi = Math.max(Math.ceil(d.edges[d.edges.length - 1]), lo + 1)
   const x = v => L + ((v - lo) / (hi - lo)) * iw
+  // Deadline cursor: the chart's x-range, in days, is its slider range. Arrows step by a tidy
+  // interval in the display unit (a tenth of a day on a card, an hour on a two-day card shown in
+  // hours), Shift+Arrow ten of them; a fresh cursor starts at P50, where the answer means something.
+  // The step is chosen so the value a key lands on is exactly the value the readout displays.
+  const cursorStep = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50].find(n => (hi - lo) * unitOf(s).k / n <= 40) || 50
+  // (the toFixed sheds float noise: 2.9 / 0.2 is 14.499… and must round to 15, not 14)
+  const snap = v => Math.round(Number((v * unitOf(s).k / cursorStep).toFixed(9))) * cursorStep / unitOf(s).k
+  const clamp = v => Math.min(hi, Math.max(lo, v))
+  const nowDays = now > 0 ? Math.min(hi, now / DAY_HOURS) : null
+  const place = e => {
+    const bb = e.currentTarget.getBoundingClientRect()
+    return clamp(lo + (((e.clientX - bb.left) / bb.width) * W - L) / iw * (hi - lo))
+  }
+  const onDown = e => {
+    if (!onDeadline) return
+    dragging.current = true
+    try { e.currentTarget.setPointerCapture?.(e.pointerId) } catch { /* capture is a nicety */ }
+    onDeadline(snap(place(e)))
+  }
+  const onMove = e => { if (dragging.current) onDeadline(snap(place(e))) }
+  const onUp = () => { dragging.current = false }
+  const onKey = e => {
+    if (!onDeadline) return
+    const stride = (e.shiftKey ? cursorStep * 10 : cursorStep) / unitOf(s).k // a step is in display units; the cursor is in days
+    const from = deadline == null ? snap(Q.p50 ?? lo) : deadline
+    let next = null
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') next = from - stride
+    else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') next = from + stride
+    else if (e.key === 'Home') next = lo
+    else if (e.key === 'End') next = hi
+    else if (e.key === 'Escape' || e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); onDeadline(null); return }
+    else return
+    e.preventDefault()
+    onDeadline(snap(clamp(next)))
+  }
+  const done = deadline != null ? probabilityDoneBy(d, deadline) : null
   // 50-dot view: stack first at the default radius, then shrink the dots if the tallest stack would not fit.
   const N = 50
   const stack = r => {
@@ -377,6 +527,7 @@ function Chart({ f, s, title }) {
   const band = s.band === 'on' && Q.p50 != null && Q.p90 != null
   const inRange = (a, b) => !band || (b > Q.p50 && a < Q.p90)
   const show = (e, text) => {
+    if (dragging.current) return // a drag moves the deadline cursor; the tooltip would only flicker
     const bb = box.current.getBoundingClientRect()
     setTip({ x: e.clientX - bb.left, y: e.clientY - bb.top, text })
   }
@@ -393,10 +544,11 @@ function Chart({ f, s, title }) {
   const shade = band ? h('rect', { className: 'ep-chart-band', x: x(Q.p50), y: T,
     width: Math.max(0, x(Q.p90) - x(Q.p50)), height: ih, fill: mix(10) }) : null
   const marks = []
+  const thing = scope === 'queue' ? 'the queue' : 'it'
   let heading, foot
   const body = []
   if (s.view === 'bars') {
-    heading = 'How long it could take'
+    heading = scope === 'queue' ? 'How long the queue could take' : 'How long it could take'
     foot = `Each bar counts simulated runs ending in that range · ${d.counts.length} bins`
     const ymax = Math.max(...d.counts, 1)
     const y = c => T + ih - (c / ymax) * ih
@@ -418,7 +570,7 @@ function Chart({ f, s, title }) {
       }))
     })
   } else if (s.view === 'cdf') {
-    heading = 'Chance it is done by'
+    heading = scope === 'queue' ? `Chance ${thing} is done by` : 'Chance it is done by'
     foot = 'Read across: pick a confidence, see the date it needs'
     const y = p => T + ih - p * ih
     ;[0, 0.25, 0.5, 0.75, 1].forEach(p => {
@@ -432,19 +584,15 @@ function Chart({ f, s, title }) {
     body.push(h('path', { key: 'area', d: `${path} L${pts[pts.length - 1][0]},${y(0)} Z`, fill: mix(14) }))
     body.push(h('path', { key: 'line', d: path, fill: 'none', stroke: mix(100), strokeWidth: 2.5, strokeLinejoin: 'round' }))
     if (tip && tip.sx != null) body.push(h('line', { key: 'cross', x1: tip.sx, x2: tip.sx, y1: T, y2: T + ih, stroke: 'var(--ui-text-tertiary)', strokeDasharray: '3 3' }))
+    if (done != null) body.push(h('circle', { key: 'dot', className: 'ep-deadline-dot', cx: x(deadline), cy: y(done), r: 4.5, fill: 'var(--ui-text-primary)', stroke: 'var(--ui-bg-card)', strokeWidth: 2 }))
     body.push(h('rect', {
       key: 'hit', x: L, y: T, width: iw, height: ih, fill: 'transparent',
       onMouseMove: e => {
         const bb = e.currentTarget.ownerSVGElement.getBoundingClientRect()
         const sx = ((e.clientX - bb.left) / bb.width) * W
-        const v = lo + ((sx - L) / iw) * (hi - lo)
-        let cc = 0
-        for (let i = 0; i < d.counts.length; i++) {
-          if (v >= d.edges[i + 1]) cc += d.counts[i]
-          else { if (v > d.edges[i]) cc += d.counts[i] * (v - d.edges[i]) / (d.edges[i + 1] - d.edges[i]); break }
-        }
+        const v = clamp(lo + ((sx - L) / iw) * (hi - lo))
         const bx = box.current.getBoundingClientRect()
-        setTip({ x: e.clientX - bx.left, y: e.clientY - bx.top, sx, text: `${Math.round(Math.min(1, cc / total) * 100)}% chance done by ${fmt(Math.max(v, lo), s)}${us}` })
+        setTip({ x: e.clientX - bx.left, y: e.clientY - bx.top, sx, text: `${Math.round(probabilityDoneBy(d, v) * 100)}% chance done by ${fmt(v, s)}${us}` })
       },
       onMouseLeave: hide
     }))
@@ -471,23 +619,59 @@ function Chart({ f, s, title }) {
     marks.push(h('text', { key: 'ml' + k, className: 'lbl', x: flip ? xx - 4 : xx + 4, y: T - 10 - (j % 2) * 13, textAnchor: flip ? 'end' : 'start' },
       `${k.toUpperCase()} ${fmt(Q[k], s)}${us}`))
   })
+  const labelled = marks.filter(n => n.type === 'text').length
+  // NOW: where the running card is today. Pinned to the right edge once the card has outrun the
+  // chart, but the label keeps the true elapsed time (the plus says it is off the chart).
+  if (nowDays != null) {
+    const nx = x(nowDays), row = labelled % 2, flip = nx > W - R - 90, ran = now / DAY_HOURS
+    marks.push(h('line', { key: 'now', className: 'ep-now', 'data-marker': 'now', x1: nx, x2: nx, y1: T - 4, y2: T + ih, stroke: 'var(--ui-red)', strokeWidth: 2.5 }))
+    marks.push(h('text', { key: 'nowl', className: 'now', x: flip ? nx - 4 : nx + 4, y: T - 10 - row * 13, textAnchor: flip ? 'end' : 'start' },
+      `NOW ${fmt(ran, s)}${us}${nowDays < ran ? '+' : ''}`))
+  }
+  // Deadline cursor: the overrun side of it is tinted, and a handle names the target. A target
+  // beyond this chart's range pins to its edge; the readout still answers for the real target.
+  const dv = deadline == null ? null : clamp(deadline)
+  let overrun = null
+  if (dv != null) {
+    const dx = x(dv), flip = dx > W - R - 70
+    overrun = h('rect', { key: 'overrun', className: 'ep-under ep-under-overrun', 'data-under': 'overrun', x: dx, y: T, width: Math.max(0, W - R - dx), height: ih })
+    marks.push(h('line', { key: 'deadline', className: 'ep-deadline', 'data-marker': 'deadline', x1: dx, x2: dx, y1: T - 6, y2: T + ih, stroke: 'var(--ui-text-primary)', strokeWidth: 2, strokeDasharray: '6 3' }))
+    marks.push(h('path', { key: 'dh', className: 'ep-deadline-handle', d: `M${dx - 5} ${T - 14} L${dx + 5} ${T - 14} L${dx} ${T - 6} Z`, fill: 'var(--ui-text-primary)', stroke: 'none' }))
+    marks.push(h('text', { key: 'dl', className: 'lbl', 'data-marker': 'deadline-label', x: flip ? dx - 9 : dx + 9, y: T - 12, textAnchor: flip ? 'end' : 'start' }, `by ${fmt(deadline, s)}${us}`))
+  }
+  const pct = done == null ? null : Math.round(done * 100)
+  const aria = `${heading}. P50 ${fmt(Q.p50, s)}${us}, P90 ${fmt(Q.p90, s)}${us}.` +
+    (nowDays != null ? ` NOW ${fmt(now / DAY_HOURS, s)}${us}.` : '') +
+    (done != null ? ` By ${fmt(deadline, s)}${us}: ${pct}% chance done, ${100 - pct}% overrun risk.` : '')
   return h('section', { className: 'ep-card' },
     h('div', { className: 'ep-chead' },
       h('h3', null, heading),
+      done != null
+        ? h('div', { key: 'pill', className: 'ep-pill', role: 'status', 'aria-live': 'polite' },
+          h('span', { className: 'ontime' }, `By ${fmt(deadline, s)}${us}: ${pct}% chance done`),
+          done < 1 ? h('span', { className: 'risk' }, `${100 - pct}% overrun risk`) : null)
+        : h('span', { key: 'pill', className: 'ep-pill off' }, h('span', null, 'Click the chart to ask: will we hit a deadline?')),
       h('div', { className: 'ep-acts' },
+        done != null ? h('button', { type: 'button', className: 'ep-btn', 'aria-label': 'Clear deadline cursor', onClick: () => onDeadline(null) }, 'Clear') : null,
         h('div', { className: 'ep-tabs', role: 'group', 'aria-label': 'Chart view' },
           [['bars', 'Distribution'], ['cdf', 'Chance done by'], ['dots', '50 dots']].map(([v, label]) =>
             h('button', { key: v, type: 'button', 'aria-pressed': s.view === v, onClick: () => s.set({ view: v }) }, label))),
         h('button', { ref: toggle, type: 'button', className: 'ep-icobtn', 'aria-label': 'Chart settings', 'aria-expanded': pop,
           'aria-controls': 'ep-chart-settings', title: 'Chart settings', onClick: () => setPop(v => !v) }, h(Sliders)))),
     pop ? h('div', { ref: panel, id: 'ep-chart-settings', className: 'ep-pop', role: 'group', 'aria-label': 'Chart settings' },
-      h(Settings, { s, f, title })) : null,
+      h(Settings, { s, f, title, badge: scope !== 'queue' })) : null,
     h('div', { className: 'ep-chart', ref: box },
-      h('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${heading}. P50 ${fmt(Q.p50, s)}${us}, P90 ${fmt(Q.p90, s)}${us}.` },
-        shade, h('g', null, grid), h('g', null, body), h('g', null, marks)),
+      h('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': aria, onPointerDown: onDown, onPointerMove: onMove, onPointerUp: onUp, onPointerCancel: onUp },
+        shade, overrun, h('g', null, grid), h('g', null, body), h('g', null, marks)),
+      // The same plot area, as a slider for the keyboard. Pointer events stay with the chart.
+      h('div', { className: 'ep-cursor-hit', role: 'slider', tabIndex: 0, 'aria-label': 'Deadline cursor', 'aria-orientation': 'horizontal',
+        'aria-valuemin': Number(fmt(lo, s)), 'aria-valuemax': Number(fmt(hi, s)),
+        ...(dv == null ? {} : { 'aria-valuenow': Number(fmt(dv, s)), 'aria-valuetext': `${fmt(deadline, s)} ${unitOf(s).long}, ${pct}% chance done` }),
+        'aria-describedby': 'ep-cursor-help', style: { left: L, top: T, width: iw, height: ih }, onKeyDown: onKey }),
+      h('span', { id: 'ep-cursor-help', hidden: true }, 'Left and Right arrows move the deadline; Shift and an arrow moves further; Home and End jump to the chart edges; Escape clears it.'),
       tip ? h('div', { className: 'ep-tip', style: { left: tip.x, top: tip.y } }, tip.text) : null),
     h('div', { className: 'ep-foot' }, h('span', null, foot),
-      h('span', null, band ? 'Shaded: the likely range, P50 to P90 · ' : '', 'Simulated spread, not observed outcomes')))
+      h('span', null, band ? 'Shaded: the likely range, P50 to P90 · ' : '', overrun ? 'Tinted: past the deadline · ' : '', 'Simulated spread, not observed outcomes')))
 }
 
 // ---------------------------------------------------------------------------- side pieces
@@ -511,7 +695,7 @@ function Opts({ s, k, values, multi }) {
   }))
 }
 
-function Settings({ s, f, title }) {
+function Settings({ s, f, title, badge = true }) {
   const Q = f && f.ok ? f.percentiles_days : null
   const us = unitOf(s).short
   return h('div', { className: 'ep-set' },
@@ -525,7 +709,8 @@ function Settings({ s, f, title }) {
     h('fieldset', null, h('legend', null, 'Markers'), h(Opts, { s, k: 'marks', multi: true, values: MARKS.map(m => [m, m.toUpperCase()]) })),
     h('fieldset', null, h('legend', null, 'Shade the likely range'), h(Opts, { s, k: 'band', values: [['on', 'P50 to P90'], ['off', 'Off']] })),
     h('fieldset', null, h('legend', null, 'Units'), h(Opts, { s, k: 'unit', values: [['days', 'Days'], ['hours', 'Hours']] })),
-    Q && Q.p50 != null ? h('fieldset', null, h('legend', null, 'On the Kanban card'),
+    // The Kanban badge previews one card's estimate; a queue has no card to decorate.
+    badge && Q && Q.p50 != null ? h('fieldset', null, h('legend', null, 'On the Kanban card'),
       h('div', { className: 'ep-kcard' },
         h('p', { title }, title),
         h('span', { className: 'ep-badge' }, h(Mark, { size: 11 }), `P50 ${fmt(Q.p50, s)}${us} · P90 ${fmt(Q.p90, s)}${us}`),
@@ -548,7 +733,21 @@ function Risks({ f, s }) {
         : h('p', { className: 'ep-muted' }, 'Epoch flagged no single risk worth naming for this card.')))
 }
 
-function History({ items, s }) {
+function Drivers({ drivers, s, onPick }) {
+  const us = unitOf(s).short
+  const rows = drivers.slice(0, 8).map(d => h('li', { key: d.id },
+    h('button', { type: 'button', className: 'ep-driver', title: 'Open this card\'s forecast', onClick: () => onPick(d) },
+      h('b', { className: 'ep-driver-pct' }, d.risk_share_pct > 0 && d.risk_share_pct < 0.5 ? '<1%' : `${Math.round(d.risk_share_pct)}%`), // a sliver is not nothing
+      h('span', { className: 'ep-driver-title', title: d.title }, d.title),
+      h('span', { className: 'ep-driver-range' }, `P50 ${fmt(d.p50, s)}${us} · P90 ${fmt(d.p90, s)}${us}`),
+      h('span', { className: 'ep-meter', 'aria-hidden': true }, h('i', { style: { width: `${Math.max(2, d.risk_share_pct)}%` } })))))
+  return h('section', { className: 'ep-card' },
+    h('div', { className: 'ep-chead' }, h('h3', null, 'Top schedule-risk drivers'),
+      h('span', { className: 'ep-count' }, '% of schedule variance')),
+    rows.length ? h('ol', { className: 'ep-drivers' }, rows) : h('p', { className: 'ep-muted' }, 'No hinted cards to rank.'))
+}
+
+function History({ items, s, calibration }) {
   const us = unitOf(s).short
   const runs = items.map(c => ({
     ...c, p90: Number.isFinite(c.p90_days) && c.p90_days > 0 && c.p90_days >= c.p50_days ? c.p90_days : null
@@ -557,9 +756,11 @@ function History({ items, s }) {
   const hasRange = runs.some(c => c.p90 !== null)
   const hasP50Only = runs.some(c => c.p90 === null)
   const sx = v => 4 + (v / cmax) * 112
+  const note = calibrationLine(calibration)
   return h('section', { className: 'ep-card' },
     h('div', { className: 'ep-chead' }, h('h3', null, 'Estimate vs actual')),
     h('div', { className: 'ep-list' },
+      note ? h('p', { key: 'cal', className: 'ep-calnote' + (note.tone ? ' ' + note.tone : '') }, note.text) : null,
       items.length
         ? h('div', { className: 'ep-cal' }, runs.map((c, i) => {
           const p90 = c.p90, late = p90 !== null && c.actual_days > p90
@@ -639,9 +840,86 @@ function HintCard({ lead }) {
   ]
 }
 
+// The line under the headline for a card that is running: how long it has been going, and what is
+// left of its forecast from here. Past every simulated run it says that, and what to do about it.
+function BurnLine({ now, cond, s }) {
+  if (!(now > 0) || !cond) return null
+  const us = unitOf(s).short
+  const at = v => h('b', null, `${fmt(v, s)}${us}`)
+  if (cond.overrun) {
+    return h('p', { className: 'ep-burn', role: 'status', 'data-burn': 'overrun' },
+      h('span', { className: 'ep-nowchip' }, 'NOW'),
+      h('span', null, 'Running ', at(cond.elapsed_days), ' — past all simulated runs (+', at(cond.exceeded_p95_by), ' past P95); inspect blockers or re-estimate.'))
+  }
+  const r = cond.remaining_days
+  return h('p', { className: 'ep-burn', role: 'status', 'data-burn': 'remaining' },
+    h('span', { className: 'ep-nowchip' }, 'NOW'),
+    h('span', null, 'Running ', at(cond.elapsed_days), ' so far · likely ', at(r.p50), ' left · 9 in 10 finish within ', at(r.p90), ' more',
+      cond.past_p50 ? ` · past the original P50` : ''))
+}
+
+// A hint on a chip with a Copy button. Copies through the Clipboard API, falling back to a
+// selected field for a Desktop webview without it, and says which happened.
+function legacyCopy(text) {
+  try {
+    if (typeof document === 'undefined' || !document.body || typeof document.execCommand !== 'function') return false
+    const field = document.createElement('textarea')
+    field.value = text
+    field.setAttribute('readonly', '')
+    document.body.appendChild(field)
+    field.select()
+    const ok = document.execCommand('copy')
+    field.remove()
+    return ok
+  } catch { return false }
+}
+
+function CopyChip({ text, label }) {
+  const [state, setState] = useState('')
+  const timer = useRef(null)
+  useEffect(() => () => { if (timer.current) clearTimeout(timer.current) }, [])
+  const copy = async () => {
+    let ok = false
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text)
+        ok = true
+      }
+    } catch { ok = false }
+    if (!ok) ok = legacyCopy(text)
+    setState(ok ? 'copied' : 'failed')
+    if (timer.current) clearTimeout(timer.current)
+    timer.current = setTimeout(() => setState(''), 1800)
+  }
+  return h('div', { className: 'ep-chiprow' },
+    h('code', { className: 'ep-hintcode ep-hintcode--chip', tabIndex: -1 }, text),
+    h('button', { type: 'button', className: 'ep-btn', onClick: copy, 'aria-label': `Copy ${label} ${text}` },
+      state === 'copied' ? 'Copied' : state === 'failed' ? 'Select and copy' : 'Copy'),
+    state === 'copied' ? h('span', { className: 'ep-copied', role: 'status' }, 'Copied to clipboard') : null)
+}
+
+// A card with no hint is never a dead end: the ledger's own finished runs suggest one once enough
+// exist, and a starter template does until then. Either way one click copies a hint onto the card.
+function HintPanel({ title, referenceClass, calibration }) {
+  const note = calibrationLine(calibration)
+  return h('div', { className: 'ep-card ep-hintpanel' },
+    h('div', { className: 'ep-eyebrow' }, h('span', { title }, title)),
+    h('h2', null, 'This card has no estimate hint yet.'),
+    h('p', { className: 'ep-muted' }, 'Add a three-point hint to the card\'s title or body and Epoch will forecast it. '),
+    referenceClass
+      ? [h('p', { key: 'l', className: 'ep-reflead' },
+          h('b', null, `Reference-class estimate (from ${referenceClass.count} completed runs)`),
+          ' — the P25, P50 and P90 of what your finished runs actually took. A starting point, not a forecast:'),
+        h(CopyChip, { key: 'c', text: hintText(referenceClass), label: 'reference-class hint' })]
+      : [h('p', { key: 'l', className: 'ep-reflead' }, h('b', null, 'Starter hint'), ' — a template to adjust to this card:'),
+        h(CopyChip, { key: 'c', text: HINT, label: 'starter hint' })],
+    note ? h('p', { key: 'n', className: 'ep-calnote' + (note.tone ? ' ' + note.tone : ''), style: { marginTop: 14 } }, note.text) : null)
+}
+
 // ---------------------------------------------------------------------------- page
 
 const keyOf = t => `${t.board}\u0000${t.id}`
+const workersLabel = n => `${n} worker${n === 1 ? '' : 's'}`
 
 function Page({ ctx, pane }) {
   const [s, setS] = useState(() => loadSettings(ctx))
@@ -649,10 +927,16 @@ function Page({ ctx, pane }) {
   const [sel, setSel] = useState(() => { try { return ctx.storage.get('selected', '') || '' } catch { return '' } })
   const [f, setF] = useState(null)
   const [hist, setHist] = useState([])
+  const [cal, setCal] = useState(null)
   const [itemId, setItemId] = useState(null)
   const [refresh, setRefresh] = useState(0)
+  const [deadline, setDeadline] = useState(null)
+  const [roll, setRollState] = useState(() => loadRoll(ctx))
+  const [rollup, setRollup] = useState(null)
   const seq = useRef(0)
+  const rseq = useRef(0)
   const requests = useRef(0)
+  const queue = roll.mode === 'queue'
 
   const sx = useMemo(() => ({
     ...s,
@@ -662,6 +946,11 @@ function Page({ ctx, pane }) {
       return next
     })
   }), [s, ctx])
+  const setRoll = patch => setRollState(prev => {
+    const next = { ...prev, ...patch }
+    try { ctx.storage.set('rollup', next) } catch { /* keep the session value */ }
+    return next
+  })
 
   const loadTasks = () => {
     const n = ++requests.current
@@ -671,12 +960,17 @@ function Page({ ctx, pane }) {
     ctx.rest('/tasks')
       .then(r => {
         if (n === requests.current) setTasks({ loading: false, tasks: Array.isArray(r?.tasks) ? r.tasks : [], errors: r?.errors || [],
-          degraded: !!r?.degraded, truncated: !!r?.truncated, totalCount: r?.total_count, iterations: r?.iterations || 0 })
+          degraded: !!r?.degraded, truncated: !!r?.truncated, totalCount: r?.total_count, iterations: r?.iterations || 0,
+          boards: Array.isArray(r?.boards) ? r.boards : [] })
       })
       .catch(e => { if (n === requests.current) setTasks({ loading: false, tasks: [], errors: [], fault: String((e && e.message) || e) }) })
     ctx.rest('/history')
-      .then(r => { if (n === requests.current) setHist(Array.isArray(r && r.items) ? r.items : []) })
-      .catch(() => { if (n === requests.current) setHist([]) })
+      .then(r => {
+        if (n !== requests.current) return
+        setHist(Array.isArray(r && r.items) ? r.items : [])
+        setCal(r && r.calibration_summary && typeof r.calibration_summary === 'object' ? r.calibration_summary : null)
+      })
+      .catch(() => { if (n === requests.current) { setHist([]); setCal(null) } })
   }
   useEffect(() => {
     let reloadTimer = null
@@ -684,7 +978,7 @@ function Page({ ctx, pane }) {
     const drop = pane.subscribe((name, p) => {
       if (name === 'view.set') {
         sx.set({ view: p.view })
-        if (p.item_id) setItemId(p.item_id)
+        if (p.item_id) { setItemId(p.item_id); setRoll({ mode: 'card' }) } // a card request always answers in Card mode
         loadTasks()
         return
       }
@@ -705,27 +999,83 @@ function Page({ ctx, pane }) {
     : tasks.tasks.find(t => keyOf(t) === sel) || tasks.tasks.find(t => t.hint) || null
   useEffect(() => {
     const n = ++seq.current
-    if (!current) { setF(null); return }
+    if (!current || queue) { setF(null); return }
     setF({ loading: true })
     ctx.rest(`/forecast?board=${encodeURIComponent(current.board)}&task_id=${encodeURIComponent(current.id)}`)
       .then(r => { if (n === seq.current) setF(r) })
       .catch(e => { if (n === seq.current) setF({ ok: false, error: String((e && e.message) || e) }) })
     return () => { ++seq.current }
-  }, [current && keyOf(current), current?.hint?.optimistic, current?.hint?.most_likely,
+  }, [queue, current && keyOf(current), current?.hint?.optimistic, current?.hint?.most_likely,
     current?.hint?.pessimistic, refresh])
 
+  // Queue Rollup reads one board on demand: when the mode opens, and whenever the board, the
+  // worker count or a refresh changes. A stale answer never lands over a newer request.
+  useEffect(() => {
+    if (!queue) return undefined
+    const n = ++rseq.current
+    setRollup({ loading: true })
+    ctx.rest(`/rollup?board=${encodeURIComponent(roll.board)}&workers=${roll.workers}`)
+      .then(r => {
+        if (n !== rseq.current) return
+        setRollup(r && r.ok ? r : { ok: false, errors: (r && r.errors) || [],
+          error: String((r && (r.detail || r.error)) || 'The queue rollup did not answer.') })
+      })
+      .catch(e => { if (n === rseq.current) setRollup({ ok: false, errors: [], error: String((e && e.message) || e) }) })
+    return () => { ++rseq.current }
+  }, [queue, roll.board, roll.workers, refresh])
+
   const choose = v => { ++seq.current; setItemId(null); setSel(v); try { ctx.storage.set('selected', v) } catch { /* ignore */ } }
+  const retry = () => setRefresh(v => v + 1)
   const style = { '--ep-hue': hueOf(s) }
   const us = unitOf(s)
   const withHint = tasks.tasks.filter(t => t.hint).length
   const list = tasks.tasks || []
   const errors = tasks.errors || []
+  const boardOptions = [...new Set([...(tasks.boards || []), roll.board])]
 
   let main, one = false
   if (tasks.fault) {
     one = true
     main = h(ErrorPanel, { title: 'Could not reach the Epoch backend.', cause: tasks.fault,
       fix: 'Enable the Epoch plugin in Hermes (Capabilities -> Plugins) so its backend loads, then retry.', onRetry: loadTasks })
+  } else if (queue) {
+    const r = rollup
+    if (!r || r.loading) {
+      main = h(Skeleton, { note: 'Simulating the queue…' })
+    } else if (!r.ok) {
+      one = true
+      const cause = r.errors?.length ? r.errors.join(' · ') : r.error
+      main = h(ErrorPanel, { title: 'Could not roll up this board.', cause,
+        fix: /no such board/i.test(cause || '') ? 'Hermes creates a board the first time a card lands on it. Pick another board, or retry.' : fixFor(cause),
+        onRetry: retry })
+    } else if (!r.estimated_cards) {
+      one = true
+      main = h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { size: 40 }), h('span', { className: 'ep-word' }, 'Epoch'),
+        h('b', null, r.total_cards ? 'No open cards on this board carry a hint.' : 'This board has no open cards.'),
+        h('span', null, r.unhinted_cards ? `${r.unhinted_cards} open ${r.unhinted_cards === 1 ? 'card has' : 'cards have'} no hint` : 'Add a hint to a card to roll the queue up.'),
+        h(HintCard, { lead: 'Epoch rolls up open cards that carry a three-point hint. Add one to a card:' }),
+        h('button', { type: 'button', className: 'ep-btn', onClick: retry }, 'Check again'))
+    } else {
+      const Q = { p10: r.p10, p50: r.p50, p80: r.p80, p90: r.p90, p95: r.p95 }
+      const qf = { ok: true, percentiles_days: Q, distribution: r.histogram }
+      const n = r.estimated_cards, factor = Number(r.calibration_factor) || 1
+      main = [
+        h('div', { key: 'hero', className: 'ep-hero' },
+          h('div', { className: 'ep-lead' },
+            h('div', { className: 'ep-eyebrow' }, h('span', { title: r.board }, `Queue rollup · ${r.board}`)),
+            h('h2', null, n, ' hinted cards finish in ', h('b', null, `${fmt(Q.p50, s)} ${us.long}`), ' (P50) · ',
+              h('b', null, `${fmt(Q.p90, s)} ${us.long}`), ' (P90) with ', workersLabel(r.workers), '.'),
+            h('p', { className: 'ep-meta' }, `PERT Monte Carlo over ${n} hints · ${Number(r.iterations).toLocaleString('en-US')} runs · seed ${r.seed} · ${DAY_HOURS}-hour days${factor !== 1 ? ` · ${factor.toFixed(2)}× calibration from ${r.calibration_summary?.matched_count ?? 0} recorded runs` : ''}`,
+              r.unhinted_cards ? [' ', h('span', { className: 'ep-chip ep-chip--warn', role: 'status' }, `${r.unhinted_cards} ${r.unhinted_cards === 1 ? 'card has' : 'cards have'} no hint · not counted`)] : null,
+              r.truncated ? [' ', h('span', { className: 'ep-chip', role: 'status' }, `Showing ${n + r.unhinted_cards} of ${r.total_cards} open cards`)] : null)),
+          h(Ribbon, { f: qf, s: sx })),
+        h(Tiles, { key: 'q', Q, s: sx, posted: null, hist: [] }),
+        r.histogram ? h(Chart, { key: 'chart', f: qf, s: sx, title: `${r.board} queue`, scope: 'queue', deadline, onDeadline: setDeadline }) : null,
+        h('div', { key: 'duo', className: 'ep-duo' },
+          h(Drivers, { drivers: Array.isArray(r.drivers) ? r.drivers : [], s: sx, onPick: d => { setRoll({ mode: 'card' }); choose(`${d.board}\u0000${d.id}`) } }),
+          h(History, { items: hist, s: sx, calibration: r.calibration_summary || cal }))
+      ]
+    }
   } else if (itemId && !tasks.loading && matches.length !== 1) {
     one = true
     main = h('div', { className: 'ep-empty', role: 'status' }, h(Mark, { size: 40 }), h('span', { className: 'ep-word' }, 'Epoch'),
@@ -751,28 +1101,35 @@ function Page({ ctx, pane }) {
   } else if (!f.ok) {
     one = true
     const hinted = f.hint || current.hint
-    const retry = () => setRefresh(v => v + 1)
-    main = f.errors?.length
-      ? h(ErrorPanel, { title: 'Could not read the Kanban card.', cause: f.errors.join(' · '), fix: fixFor(f.errors[0]), onRetry: retry })
-      : h(ErrorPanel, { title: hinted ? 'Epoch could not run the forecast.' : 'This card has no estimate hint yet.',
+    if (f.errors?.length) {
+      main = h(ErrorPanel, { title: 'Could not read the Kanban card.', cause: f.errors.join(' · '), fix: fixFor(f.errors[0]), onRetry: retry })
+    } else if (!hinted && !f.hint_error) {
+      // A card with nothing to forecast yet: offer a hint instead of a dead end.
+      main = h(HintPanel, { title: f.title || current.title, referenceClass: f.reference_class || null, calibration: f.calibration_summary || cal })
+    } else {
+      main = h(ErrorPanel, { title: hinted ? 'Epoch could not run the forecast.' : 'This card has no estimate hint yet.',
         cause: f.error || f.hint_error || 'Unknown error', fix: hinted ? EPOCH_FIX : null, onRetry: retry })
+    }
   } else {
     const Q = f.percentiles_days || {}
     const hint = f.hint || {}
+    const now = Number(f.elapsed_hours) > 0 ? Number(f.elapsed_hours) : 0
+    const cond = now > 0 && f.distribution ? conditionalRemaining(f.distribution, now) : null
     main = [
       h('div', { key: 'hero', className: 'ep-hero' },
         h('div', { className: 'ep-lead' },
           h('div', { className: 'ep-eyebrow' }, h('span', { title: f.title || current.title }, f.title || current.title)),
           h('h2', null, 'Likely done in ', h('b', null, `${fmt(Q.p50, s)} ${us.long}`), '. ',
             Q.p90 != null ? ['9 in 10 runs finish within ', h('b', { key: 'p90' }, `${fmt(Q.p90, s)} ${us.long}`), '.'] : null),
+          h(BurnLine, { now, cond, s }),
           h('p', { className: 'ep-meta' }, `Monte Carlo over ${hint.optimistic != null ? `the card's hint (${hint.optimistic}/${hint.most_likely}/${hint.pessimistic}h)` : "the card's hint"} · ${Number(f.iterations).toLocaleString('en-US')} runs${f.seed != null ? ` · seed ${f.seed}` : ''} · ${DAY_HOURS}-hour days`)),
         h(Ribbon, { f, s: sx })),
       h(Tiles, { key: 'q', Q, s: sx, posted: f.posted, hist }),
       f.distribution
-        ? h(Chart, { key: 'chart', f, s: sx, title: f.title || current.title })
+        ? h(Chart, { key: 'chart', f, s: sx, title: f.title || current.title, now, deadline, onDeadline: setDeadline })
         : h('div', { key: 'old', className: 'ep-empty' }, h('b', null, 'The full spread needs Epoch 0.8.'),
           h('span', null, 'This Epoch returns percentiles only. Point ', h('code', null, 'epoch_command'), ' at Epoch 0.8 or later to draw the chart.')),
-      h('div', { key: 'duo', className: 'ep-duo' }, h(Risks, { f, s: sx }), h(History, { items: hist, s: sx }))
+      h('div', { key: 'duo', className: 'ep-duo' }, h(Risks, { f, s: sx }), h(History, { items: hist, s: sx, calibration: cal }))
     ]
   }
 
@@ -781,16 +1138,29 @@ function Page({ ctx, pane }) {
       h('div', { className: 'ep-brand' }, h('span', { className: 'ep-mark' }, h(Mark, { size: 22 })), h('span', { className: 'ep-word' }, 'Epoch'),
         h('span', { className: 'ep-desc' }, 'How long a Kanban card could take')),
       h('div', { className: 'ep-ctl' },
-        h('select', { className: 'ep-select', 'aria-label': 'Kanban card', value: current ? keyOf(current) : '', onChange: e => choose(e.target.value), disabled: tasks.loading },
-          h('option', { value: '' }, 'Choose a card…'),
-          list.map(t => h('option', { key: keyOf(t), value: keyOf(t) }, `${t.title}${t.hint ? '' : '  (no hint)'}${t.board !== 'default' ? ` · ${t.board}` : ''}`))),
-        current ? h('span', { className: 'ep-chip' }, current.board) : null,
-        current ? h('span', { className: 'ep-chip' }, current.status) : null,
+        h('div', { className: 'ep-tabs ep-mode', role: 'group', 'aria-label': 'Mode' },
+          [['card', 'Card'], ['queue', 'Queue Rollup']].map(([v, label]) =>
+            h('button', { key: v, type: 'button', 'aria-pressed': roll.mode === v, onClick: () => setRoll({ mode: v }) }, label))),
+        queue
+          ? [
+            h('select', { key: 'board', className: 'ep-select', 'aria-label': 'Board', value: roll.board, disabled: tasks.loading,
+              onChange: e => setRoll({ board: e.target.value }) },
+              boardOptions.map(b => h('option', { key: b, value: b }, b))),
+            h('select', { key: 'workers', className: 'ep-select ep-workers', 'aria-label': 'Parallel workers', value: String(roll.workers),
+              onChange: e => setRoll({ workers: Number(e.target.value) }) },
+              Array.from({ length: MAX_WORKERS }, (_, i) => i + 1).map(n => h('option', { key: n, value: String(n) }, workersLabel(n))))]
+          : [
+            h('select', { key: 'card', className: 'ep-select', 'aria-label': 'Kanban card', value: current ? keyOf(current) : '', onChange: e => choose(e.target.value), disabled: tasks.loading },
+              h('option', { value: '' }, 'Choose a card…'),
+              list.map(t => h('option', { key: keyOf(t), value: keyOf(t) }, `${t.title}${t.hint ? '' : '  (no hint)'}${t.board !== 'default' ? ` · ${t.board}` : ''}`))),
+            current ? h('span', { key: 'b', className: 'ep-chip' }, current.board) : null,
+            current ? h('span', { key: 's', className: 'ep-chip' }, current.status) : null],
         h('button', { type: 'button', className: 'ep-btn', onClick: loadTasks }, tasks.loading ? 'Loading…' : 'Refresh'),
-        tasks.truncated
-          ? h('span', { className: 'ep-count', role: 'status' }, `Showing ${list.length} of ${tasks.totalCount} open cards · ${withHint} shown have a hint`)
-          : list.length ? h('span', { className: 'ep-count' }, `${withHint} of ${list.length} open cards have a hint`) : null)),
-    h('main', { className: 'ep-main' + (tasks.loading && list.length ? ' is-busy' : ''), 'aria-busy': tasks.loading || undefined },
+        queue ? null
+          : tasks.truncated
+            ? h('span', { key: 'c', className: 'ep-count', role: 'status' }, `Showing ${list.length} of ${tasks.totalCount} open cards · ${withHint} shown have a hint`)
+            : list.length ? h('span', { key: 'c', className: 'ep-count' }, `${withHint} of ${list.length} open cards have a hint`) : null)),
+    h('main', { className: 'ep-main' + (tasks.loading && list.length ? ' is-busy' : ''), 'aria-busy': tasks.loading || (queue && rollup?.loading) || undefined },
       errors.length && !tasks.degraded && !tasks.fault ? errors.map((e, i) =>
         h(ErrorPanel, { key: 'e' + i, title: 'A board could not be read.', cause: e, fix: fixFor(e), onRetry: loadTasks })) : null,
       h('div', { className: 'ep-body' + (one ? ' one' : '') }, main)))
@@ -804,9 +1174,13 @@ function badgeLabel(t, unit) {
   return `P50 ${show(t.p50_hours)} · P90 ${show(t.p90_hours)}`
 }
 
+// The forecast math, exported for the tests and for anything that wants the same answers without a chart.
+export const pure = { conditionalRemaining, probabilityDoneBy, calibrationLine, hintText, quantileFromBins }
+
 export default {
   id: 'epoch',
   name: 'Epoch',
+  pure,
   register(ctx) {
     const listeners = new Set()
     const pane = {

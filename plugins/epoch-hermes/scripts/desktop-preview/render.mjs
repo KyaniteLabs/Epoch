@@ -20,25 +20,48 @@ const VIEWPORT = [1440, 900]
 // screenshot has no such strip. Add it back for measuring so both see the viewport the issue names.
 const WINDOW = extra => [VIEWPORT[0], VIEWPORT[1] + (extra.some(a => a.startsWith('--screenshot')) ? 0 : 87)]
 // [theme, state, screenshot file]
-const SHOTS = [['light', 'data', 'desktop-light.png'], ['dark', 'data', 'desktop-dark.png'], ['light', 'empty', 'desktop-empty.png']]
+const SHOTS = [['light', 'data', 'desktop-light.png'], ['dark', 'data', 'desktop-dark.png'], ['light', 'empty', 'desktop-empty.png'],
+  ['dark', 'rollup', 'desktop-rollup-dark.png']]
 // Every state that is measured. A check is a function of the page's metrics.
-const STATES = [...SHOTS.map(([theme, state]) => ({ theme, state })), { theme: 'dark', state: 'empty' }, { theme: 'light', state: 'error' },
-  { theme: 'dark', state: 'skeleton' }, { theme: 'light', state: 'settings' }, { theme: 'light', state: 'nohint' }, { theme: 'dark', state: 'nohint' }]
+const STATES = [...SHOTS.map(([theme, state]) => ({ theme, state })), { theme: 'light', state: 'rollup' }, { theme: 'dark', state: 'empty' },
+  { theme: 'light', state: 'error' }, { theme: 'dark', state: 'skeleton' }, { theme: 'light', state: 'settings' },
+  { theme: 'light', state: 'nohint' }, { theme: 'dark', state: 'nohint' }, { theme: 'dark', state: 'unhinted' }, { theme: 'light', state: 'unhinted' }]
 const EVERY = m => [
   ['fills a 1440x900 pane without scrolling', m.viewport[0] === VIEWPORT[0] && m.viewport[1] === VIEWPORT[1] && m.scrolls === false],
   ['no horizontal overflow', m.overflowX === false],
   ['both bundled faces loaded', m.fonts.includes('Epoch Display 700') && m.fonts.includes('Epoch Mono 400')],
   ['not blank', m.ink > 120 && m.nodes > 25],
 ]
+// The marks the decision engine draws must all clear the 3:1 non-text threshold, on every theme.
+const DECISION = [
+  ['in-range bars meet 3:1 contrast, band and overrun tint included', m => m.barContrast?.['in-range'] >= 3],
+  ['tail bars meet 3:1 contrast, band and overrun tint included', m => m.barContrast?.tail >= 3],
+  ['the deadline cursor, handle and label meet 3:1 contrast', m => m.deadline >= 3],
+  ['the readout pill text meets 3:1 on both shades', m => m.pill >= 3],
+  ['the deadline cursor is a keyboard slider with a value', m => m.slider?.[0] === 'slider' && m.slider[1] === 'Deadline cursor' && m.slider[2] != null && m.slider[3] === 0],
+]
 const CHECKS = {
-  data: m => [...EVERY(m), ['no dead space under the last row', m.voidBelow <= 8], ['the chart takes the leftover height', m.chartBox && m.chartBox[1] >= 240],
-    ['in-range bars meet 3:1 contrast', m.barContrast?.['in-range'] >= 3],
-    ['tail bars meet 3:1 contrast', m.barContrast?.tail >= 3],
+  data: m => [...EVERY(m), ...DECISION, ['the NOW line, its label and chip meet 3:1 contrast', m => m.now >= 3],
+    ['no dead space under the last row', m.voidBelow <= 8], ['the chart takes the leftover height', m.chartBox && m.chartBox[1] >= 240],
     ['five percentile tiles', m.tiles === 5], ['settings closed until asked for', m.settingsToggle === true && m.settingsOpen === false],
-    ['tile row height', m.tilesBox >= 70 && m.tilesBox <= 130]],
+    ['tile row height', m.tilesBox >= 70 && m.tilesBox <= 130],
+    ['the running card shows its NOW line and what is left', m.nowMarker === true && /^NOW ?Running 1\.6d so far · likely [\d.]+d left/.test(m.burnLine || '')],
+    ['the deadline readout names both chances', /By 3\.0d: \d+% chance done/.test(m.pillText || '') && /\d+% overrun risk/.test(m.pillText || '')],
+    ['the calibration diagnosis heads Estimate vs actual', /^Past 8 runs took 1\.26× your likely estimate \(5\/6 inside P90\) — Queue Rollup applies a 1\.26× correction$/.test(m.calibration || '')]],
+  rollup: m => [...EVERY(m), ...DECISION, ['no dead space under the last row', m.voidBelow <= 8], ['the chart takes the leftover height', m.chartBox && m.chartBox[1] >= 240],
+    ['the mode switch sits in the header, on Queue Rollup', m.modeSwitch?.join('|') === 'Card:false|Queue Rollup:true'],
+    ['a board and a worker count replace the card picker', m.cardPicker === false && m.workers === '2'],
+    ['the headline counts the hinted cards and the workers', /^6 hinted cards finish in 6\.0 days \(P50\) · 8\.5 days \(P90\) with 2 workers\.$/.test(m.headline || '')],
+    ['unhinted cards are counted, not simulated', m.warnChip === '2 cards have no hint · not counted'],
+    ['six ranked schedule-risk drivers, widest card first', m.drivers === 6 && m.driverPcts?.[0] === '89%' && m.driverContrast >= 3],
+    ['driver bars meet 3:1 contrast', m.driverContrast >= 3],
+    ['no card-mode chips in the header', m.burnLine === null],
+    ['the deadline readout answers for the queue', /By 7\.0d: \d+% chance done/.test(m.pillText || '')]],
   empty: m => [...EVERY(m), ['branded empty panel with the hint', m.emptyTitle === 'No open Kanban cards.' && m.hintShown],
     ['no chart settings without a chart', m.settingsToggle === false && m.settingsOpen === false]],
   nohint: m => [...EVERY(m), ['says no card has a hint yet', m.emptyTitle === 'No card has an estimate hint yet.' && m.hintShown],
+    ['no chart settings without a chart', m.settingsToggle === false]],
+  unhinted: m => [...EVERY(m), ['no dead end: a reference-class chip and a Copy button', m.panelTitle === 'This card has no estimate hint yet.' && m.chip === 'epoch: 5/10/20h' && m.copyButton === 'Copy'],
     ['no chart settings without a chart', m.settingsToggle === false]],
   error: m => [...EVERY(m), ['the board error shows its cause, fix and retry', m.alerts === 1 && m.retry]],
   skeleton: m => [...EVERY(m), ['placeholders stand in for the page', m.skeleton >= 20 && m.tiles === 0],
@@ -114,10 +137,10 @@ const main = async () => {
       failed += bad.length
       console.log(`${bad.length ? '✖' : '✓'} ${theme}/${state}  viewport: ${m.viewport.join('x')}  void below last row: ${m.voidBelow}px  chart: ${m.chartBox?.join('x')}  `
         + `fonts: ${m.fonts.join(' + ') || 'none'}  ink: ${m.ink}`)
-      if (m.barContrast) {
-        console.log(`    Bar contrast: ${Object.entries(m.barContrast).map(([range, ratio]) =>
-          `${range} ${ratio?.toFixed(2) ?? 'missing'}:1`).join(', ')}`)
-      }
+      const ratio = value => value == null ? 'missing' : `${value.toFixed(2)}:1`
+      if (m.barContrast) console.log(`    Bar contrast: ${Object.entries(m.barContrast).map(([range, r]) => `${range} ${ratio(r)}`).join(', ')}`)
+      if (m.deadline != null) console.log(`    ${m.now != null ? `NOW ${ratio(m.now)} · ` : ''}deadline ${ratio(m.deadline)} · pill ${ratio(m.pill)}${m.driverContrast != null ? ` · drivers ${ratio(m.driverContrast)}` : ''}`)
+      if (m.pillText) console.log(`    Readout: ${m.pillText}`)
       for (const [name] of bad) console.log(`    ✗ ${name}`)
       const shot = shotsFor(theme).find(([, s]) => s === state)
       if (shot && shots) {
