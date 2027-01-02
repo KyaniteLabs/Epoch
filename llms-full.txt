@@ -86,7 +86,7 @@ PERT three-point estimation (O + 4M + P) / 6.
 - `optimistic` (number, required) — Best-case duration
 - `most_likely` (number, required) — Most probable duration
 - `pessimistic` (number, required) — Worst-case duration
-- `unit` (enum: hours|days|weeks|months, default "hours")
+- `unit` (enum: minutes|hours|days|weeks|months, default "hours"; minutes = 1/60 h, the calibration ledger stays hour-denominated)
 - Returns: expected, stdDeviation, confidence95, confidence99, urgencyCategory, feedbackToken
 
 #### cocomo_estimate
