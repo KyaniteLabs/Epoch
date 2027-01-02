@@ -1,5 +1,7 @@
 // Terminal-only metadata: weak keys retain neither results nor raw samples and
 // cannot add fields to the JSON/MCP/HTTP contract.
+import type { TimeUnit } from "../types/index.js";
+
 interface Histogram {
   readonly count: number;
   readonly min: number;
@@ -7,6 +9,8 @@ interface Histogram {
   readonly median: number;
   readonly p90: number;
   readonly seed: number;
+  /** Time unit of min/max/edges: the schedule's `unit` (default days). */
+  readonly unit: TimeUnit;
   readonly counts: readonly number[];
 }
 const histograms = new WeakMap<object, Histogram>();
@@ -23,6 +27,7 @@ export function captureHistogram(
   median: number,
   p90: number,
   seed = 42,
+  unit: TimeUnit = "days",
 ): void {
   const min = sorted[0];
   const max = sorted[sorted.length - 1];
@@ -32,12 +37,13 @@ export function captureHistogram(
     const index = binIndex(value, min, max);
     counts[index] = (counts[index] ?? 0) + 1;
   }
-  histograms.set(result, { count: sorted.length, min, max, median, p90, seed, counts });
+  histograms.set(result, { count: sorted.length, min, max, median, p90, seed, unit, counts });
 }
 
 /** The chart's data, for agents and UIs that draw it themselves (opt-in on monte_carlo_schedule). */
 export interface Distribution {
-  readonly unit: "days";
+  /** Time unit of edges/min/max: the schedule's `unit` (default days). */
+  readonly unit: TimeUnit;
   readonly iterations: number;
   readonly seed: number;
   /** HISTOGRAM_BINS + 1 bin edges, ascending; bin i covers [edges[i], edges[i + 1]). */
@@ -60,7 +66,7 @@ export function histogramDistribution(result: unknown): Distribution | undefined
   const width = (h.max - h.min) / HISTOGRAM_BINS;
   const edges = Array.from({ length: HISTOGRAM_BINS + 1 }, (_, i) => round4(i === HISTOGRAM_BINS ? h.max : h.min + width * i));
   return {
-    unit: "days",
+    unit: h.unit,
     iterations: h.count,
     seed: h.seed,
     edges,
@@ -115,12 +121,12 @@ export function renderHistogram(result: unknown, options: HistogramRenderOptions
   const runs = h.count.toLocaleString("en-US");
 
   if (h.count === 1) {
-    return `No distribution: one iteration (${reported(fields, "p50", h.min)} days). Run more iterations to chart the spread.`;
+    return `No distribution: one iteration (${reported(fields, "p50", h.min)} ${h.unit}). Run more iterations to chart the spread.`;
   }
 
   // Every fixed line fits the 40-column minimum (bar the most extreme seeds).
   const dot = ascii ? " - " : " · ";
-  const header = `8h days${dot}${runs} runs${dot}seed ${h.seed}`;
+  const header = `${h.unit === "days" ? "8h days" : h.unit}${dot}${runs} runs${dot}seed ${h.seed}`;
   const footer = "Simulated spread, not observed outcomes.";
 
   if (h.max === h.min) {
@@ -128,7 +134,7 @@ export function renderHistogram(result: unknown, options: HistogramRenderOptions
     // 20 zero-width bins.
     return [
       header,
-      `All runs: ${reported(fields, "p50", h.min)} days (point mass).`,
+      `All runs: ${reported(fields, "p50", h.min)} ${h.unit} (point mass).`,
       "The estimates leave no spread to chart.",
       footer,
     ].join("\n");

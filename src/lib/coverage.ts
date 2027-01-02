@@ -54,7 +54,8 @@
 
 import { loadLedgerWithOverlays, LEGACY_BASIS_VERSION, CURRENT_BASIS_VERSION } from "./ledger.js";
 import { isExcluded } from "./exclusion.js";
-import { extractEstimatedHours, ESTIMATE_UNIT_TO_HOURS } from "./feedback.js";
+import { extractEstimatedHours } from "./feedback.js";
+import { recordedEstimateValueToHours } from "./units.js";
 import { calibrationTaskCounts, type CalibrationTaskCounts } from "./calibration-provenance.js";
 
 /** Matches the "sufficient data" threshold used elsewhere (analytics.ts referenceClassEstimate, `filtered.length >= 5`). */
@@ -185,17 +186,15 @@ interface CleanPair {
 
 /**
  * Convert a PERT output value (expected/stdDeviation) recorded in the row's
- * unit to hours, using the same 8/40/160 table feedback.ts applies at ingest
- * (extractEstimatedHours / ESTIMATE_UNIT_TO_HOURS) — never a local copy.
+ * unit to hours through the shared unit table (lib/units.ts, the same
+ * authority feedback.ts applies at ingest) — never a local copy.
  * A missing unit field means hours (mirrors extractEstimatedHours); an
  * unrecognized unit returns null ("cannot convert — skip this source") so an
  * ambiguous row falls back to the empirical-ratio interval instead of being
  * scored against a unit-corrupted interval.
  */
 function pertValueToHours(value: number, unit: unknown): number | null {
-  if (unit === undefined) return value;
-  const factor = ESTIMATE_UNIT_TO_HOURS[unit as string];
-  return factor === undefined ? null : value * factor;
+  return recordedEstimateValueToHours(value, unit);
 }
 
 /** Load exclusion-filtered, overlay-merged matched pairs with enough data to predict an interval. Mirrors calibration-factors.ts's loadPertMatchedRecords() "clean path" pattern, generalized to every tool. */

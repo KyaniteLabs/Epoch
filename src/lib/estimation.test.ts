@@ -754,12 +754,15 @@ describe("monteCarloSim", () => {
     expect(Math.abs(result.estimatedHours - p50Days * 8)).toBeLessThan(1);
   });
 
-  it("includes estimatedCost (estimatedHours × 50000)", () => {
+  it("no longer emits the deprecated estimatedCost alias (removed in 0.9)", () => {
     const result = monteCarloSim([
       { name: "Task", optimistic: 2, mostLikely: 5, pessimistic: 10 },
     ], 1000, 42);
-    expect(result.estimatedCost).toBeGreaterThan(0);
-    expect(result.estimatedCost).toBeCloseTo(result.estimatedHours * 50000, -3);
+    expect("estimatedCost" in result).toBe(false);
+    expect(Object.keys(result)).not.toContain("estimatedCost");
+    // The accurate token count stays: 50k tokens per working hour of the p50 estimate.
+    expect(result.estimatedTokens).toBeGreaterThan(0);
+    expect(result.estimatedTokens).toBeCloseTo(result.estimatedHours * 50000, -3);
   });
 
   it("reports convergence for high iteration count", () => {

@@ -11,6 +11,7 @@ import { checkRecordActual, estimateStage } from "./estimate-lifecycle.js";
 import { canonicalizeToolName, ESTIMATION_TOOL_NAMES } from "./tool-aliases.js";
 import { debugLog } from "./internal/logging.js";
 import { appendLine, appendLines, isDryRun, DRY_RUN_FILE, DRY_RUN_ESTIMATES_FILE } from "./feedback-ledger.js";
+import { ESTIMATE_UNIT_TO_HOURS, recordedEstimateValueToHours } from "./units.js";
 
 /** Default minimum matched-pair sample size required before a calibration verdict is reported. */
 const DEFAULT_MIN_N_FOR_VERDICT = 20;
@@ -19,14 +20,14 @@ const DEFAULT_MIN_N_FOR_VERDICT = 20;
 /** Actuals must be positive to be recorded. */
 const MINIMUM_RECORDED_ACTUAL_HOURS = 0;
 
-/** Units an actual may be submitted in; normalized to hours at ingest (day/week use the same 8h/40h work-period convention as estimation.ts's toHours()). */
+/** Units an actual may be submitted in; normalized to hours at ingest through the shared unit table (lib/units.ts; days=8h, weeks=40h work periods). */
 export type ActualUnit = "minutes" | "hours" | "days" | "weeks";
 
 const ACTUAL_UNIT_TO_HOURS: Record<ActualUnit, number> = {
-  minutes: 1 / 60,
-  hours: 1,
-  days: 8,
-  weeks: 40,
+  minutes: ESTIMATE_UNIT_TO_HOURS.minutes,
+  hours: ESTIMATE_UNIT_TO_HOURS.hours,
+  days: ESTIMATE_UNIT_TO_HOURS.days,
+  weeks: ESTIMATE_UNIT_TO_HOURS.weeks,
 };
 
 /** Ratio (in either direction) between normalized actual hours and the matched estimate's hours above which a unit mistake (e.g. person-months entered as hours) is likely. Recorded, not silently ingested — flagged "unit_suspect". */
@@ -44,17 +45,11 @@ export const UNIT_SUSPECT_FLAG_HINT =
 
 /**
  * Hours-per-unit conversion for estimate outputs recorded with a `unit` field
- * (PERT `expected`/`stdDeviation` and friends). Same 8h-day / 40h-week /
- * 160h-month work-period convention as estimation.ts's toHours(). Shared so
- * read-side consumers (coverage.ts interval scoring) convert with the exact
- * table used at ingest instead of duplicating it.
+ * (PERT `expected`/`stdDeviation` and friends). Re-exported from the single
+ * unit table (lib/units.ts) so read-side consumers (coverage.ts interval
+ * scoring) and every ingest path convert with the exact same table.
  */
-export const ESTIMATE_UNIT_TO_HOURS: Record<string, number> = {
-  hours: 1,
-  days: 8,
-  weeks: 40,
-  months: 160,
-};
+export { ESTIMATE_UNIT_TO_HOURS };
 
 export function normalizeActualHours(value: number, unit?: ActualUnit): number {
   if (!unit) return value;
@@ -622,10 +617,8 @@ export function extractEstimatedHours(outputs: Record<string, unknown>): number 
   if (typeof outputs["estimatedMinutes"] === "number") return outputs["estimatedMinutes"] / 60;
   if (typeof outputs["estimatedSeconds"] === "number") return outputs["estimatedSeconds"] / 3600;
   if (typeof outputs["expected"] === "number") {
-    const unit = outputs["unit"];
-    if (unit === undefined) return outputs["expected"]; // no unit field — assume hours
-    const factor = ESTIMATE_UNIT_TO_HOURS[unit as string];
-    return factor === undefined ? null : outputs["expected"] * factor; // unrecognized unit — skip to avoid corrupting calibration
+    // no unit field — assume hours; unrecognized unit — skip to avoid corrupting calibration
+    return recordedEstimateValueToHours(outputs["expected"], outputs["unit"]);
   }
   if (typeof outputs["personMonthsLlmAdjusted"] === "number") {
     return outputs["personMonthsLlmAdjusted"] * 160;

@@ -652,8 +652,13 @@ epoch pert-estimate --optimistic 2 --most-likely 4 --pessimistic 12 --unit hours
 # Token-to-time bridge
 epoch token-time-bridge --tokens 50000 --model claude-sonnet-4-20250514
 
-# Monte Carlo simulation
+# Monte Carlo simulation — task durations and p10–p95 are in --unit (minutes|hours|days|weeks|months;
+# default days = 8 working hours, so hour-grained tasks pass --unit hours). estimatedHours is always working hours.
 epoch monte-carlo-schedule --tasks '[{"name":"A","optimistic":2,"most_likely":4,"pessimistic":8}]'
+epoch monte-carlo-schedule --tasks '[{"name":"A","optimistic":2,"most_likely":4,"pessimistic":8}]' --unit hours --target-hours 8
+
+# Critical path — durations, total_duration and slack are in --unit (same units and default)
+epoch critical-path --tasks '[{"name":"A","duration":2,"predecessors":[]},{"name":"B","duration":3,"predecessors":["A"]}]' --unit hours
 
 # COCOMO II estimate
 epoch cocomo-estimate --kloc 15

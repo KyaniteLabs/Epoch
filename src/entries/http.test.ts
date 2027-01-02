@@ -640,6 +640,55 @@ describe("HTTP API", () => {
       expect(body.ok).toBe(false);
     });
 
+    it("record-actual honors unit: minutes and rejects an unknown unit instead of silently storing hours (issue #355)", async () => {
+      const json = { "Content-Type": "application/json" };
+      const est = await app.request("/v1/tools/pert_estimate", {
+        method: "POST",
+        headers: json,
+        body: JSON.stringify({ optimistic: 26, most_likely: 38, pessimistic: 70, unit: "minutes" }),
+      });
+      expect(est.status).toBe(200);
+      const pending = (await (await app.request("/v1/feedback/pending")).json()) as unknown;
+      const findMinutesRow = (node: unknown): { id: string } | undefined => {
+        if (Array.isArray(node)) return node.map(findMinutesRow).find(Boolean);
+        if (node && typeof node === "object") {
+          const o = node as Record<string, unknown>;
+          const outputs = o.outputs as Record<string, unknown> | undefined;
+          if (typeof o.id === "string" && outputs?.unit === "minutes") return { id: o.id };
+          for (const v of Object.values(o)) { const hit = findMinutesRow(v); if (hit) return hit; }
+        }
+        return undefined;
+      };
+      const row = findMinutesRow(pending);
+      if (!row) throw new Error("minutes estimate not found in /v1/feedback/pending");
+      const estimateId = row.id;
+
+      const bad = await app.request("/v1/feedback/record-actual", {
+        method: "POST", headers: json,
+        body: JSON.stringify({ estimate_id: estimateId, actual_hours: 45, unit: "fortnights" }),
+      });
+      expect(bad.status).toBe(400);
+      expect(((await bad.json()) as { error: { message: string } }).error.message).toContain("minutes|hours|days|weeks");
+
+      const res = await app.request("/v1/feedback/record-actual", {
+        method: "POST", headers: json,
+        body: JSON.stringify({ estimate_id: estimateId, actual_hours: 45, unit: "minutes" }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { ok: boolean; data: { actualHours: number; flagged?: string } };
+      expect(body.ok).toBe(true);
+      expect(body.data.flagged).toBeUndefined();
+      // The response echoes the caller's input (45); the hour-denominated ledger
+      // must hold 0.75 h — a 0.69 h estimate vs 0.75 h actual is no unit mismatch.
+      const stored = readFileSync(join(TEST_DIR, "feedback.jsonl"), "utf-8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { estimateId: string; actualHours: number; unitSuspect?: boolean })
+        .find((r) => r.estimateId === estimateId);
+      expect(stored?.actualHours).toBe(0.75);
+      expect(stored?.unitSuspect).toBeUndefined();
+    });
+
     it("enforces the 1 MB cap on /v1/feedback/batch-record-actuals (previously unchecked)", async () => {
       const res = await app.request("/v1/feedback/batch-record-actuals", {
         method: "POST",
@@ -998,7 +1047,7 @@ describe("HTTP API", () => {
       expect(prop(pert, "optimistic").type).toBe("number");
       expect(prop(pert, "most_likely").type).toBe("number");
       expect(prop(pert, "pessimistic").type).toBe("number");
-      expect(prop(pert, "unit").enum).toEqual(["hours", "days", "weeks", "months"]);
+      expect(prop(pert, "unit").enum).toEqual(["minutes", "hours", "days", "weeks", "months"]);
 
       const abd = toolRequestSchema(spec, "add_business_days");
       expect(prop(abd, "start_date").type).toBe("string");

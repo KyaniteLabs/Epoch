@@ -3,6 +3,8 @@
 // KyaniteLabs | Time Estimation for LLMs
 // ---------------------------------------------------------------------------
 
+import type { TIME_UNITS } from "../lib/units.js";
+
 // ---- Primitives & Enums ---------------------------------------------------
 
 /** How urgent the estimate window is, used for PERT output categorization. */
@@ -11,8 +13,8 @@ export type UrgencyCategory = "short" | "medium" | "long";
 /** Confidence qualifier attached to estimates and forecasts. */
 export type ConfidenceLevel = "likely" | "optimistic" | "pessimistic";
 
-/** Time units understood across all estimation tools. */
-export type TimeUnit = "hours" | "days" | "weeks" | "months";
+/** Time units understood across all estimation tools — derived from the single unit table in lib/units.ts, so the type, the zod enum and the hour conversion cannot drift. */
+export type TimeUnit = (typeof TIME_UNITS)[number];
 
 // ---- Branded Types (Matt Pocock Pattern) ----------------------------------
 
@@ -206,30 +208,28 @@ export interface RiskEvent {
 }
 
 export interface MonteCarloResult {
-  /** 10th-percentile completion date (optimistic). */
+  /** Time unit of the p10–p95 percentiles, riskEvents impact and the distribution (default days). */
+  readonly unit: TimeUnit;
+  /** 10th-percentile completion duration (optimistic), in `unit`. */
   readonly p10: string;
-  /** 50th-percentile completion date (median). */
+  /** 50th-percentile completion duration (median), in `unit`. */
   readonly p50: string;
-  /** 80th-percentile completion date. */
+  /** 80th-percentile completion duration, in `unit`. */
   readonly p80: string;
-  /** 90th-percentile completion date. */
+  /** 90th-percentile completion duration, in `unit`. */
   readonly p90: string;
-  /** 95th-percentile completion date (conservative). */
+  /** 95th-percentile completion duration (conservative), in `unit`. */
   readonly p95: string;
-  /** Median estimate converted to hours (p50 × 8). Enables feedback token. */
+  /** Median estimate converted to working hours (p50 × hours per unit). Enables feedback token. */
   readonly estimatedHours: number;
-  /** Rough AI token budget at p50 (50k tokens/hour × estimatedHours). A token count, not money. */
+  /** Rough AI token budget at p50 (50k tokens/hour × estimatedHours). A token count, not money.
+   * `estimatedCost` — a deprecated alias of this field that was a token count despite its
+   * name — was removed in 0.9 as its schema documented. */
   readonly estimatedTokens: number;
   /**
-   * @deprecated Same value as `estimatedTokens`. Despite the name it is a token
-   * count, not a dollar amount (every other `estimatedCost` in Epoch is USD).
-   * Kept for compatibility; removed in 0.9. Use `estimatedTokens`.
-   */
-  readonly estimatedCost: number;
-  /**
    * P(total duration ≤ target_hours): the probability the simulated project
-   * fits within the caller-supplied deadline, where task durations are in
-   * 8-hour days (targetHours/8 in day units). `null` when no `target_hours`
+   * fits within the caller-supplied deadline, where target_hours is always in
+   * working hours and task durations are in `unit` (targetHours / hours-per-unit). `null` when no `target_hours`
    * was supplied — the metric is only reported against a real deadline,
    * never a fabricated target. (Previously this field always read ~0.80
    * because the "target" was the simulation's own p80 — a tautology.)
@@ -313,11 +313,13 @@ export interface CpmResult {
   readonly critical_path: readonly string[];
   /** Slack (float) per task in the same unit as duration. */
   readonly slack_per_task: Readonly<Record<string, number>>;
-  /** Total project duration. */
+  /** Total project duration, in `unit` (default days, 8 working hours). */
   readonly total_duration: number;
   /** Cumulative merge-bias adjustment applied. */
   readonly merge_bias_adjustment: number;
-  /** Total duration converted to hours (total_duration × 8). Enables feedback token. */
+  /** Time unit of `total_duration` and `slack_per_task` (default "days"). */
+  readonly unit: TimeUnit;
+  /** Total duration converted to working hours (total_duration × hours per unit). Enables feedback token. */
   readonly estimatedHours: number;
   /** Estimated token cost for AI-assisted work (tokens/hour × estimatedHours). */
   readonly estimatedTokenCost: number;

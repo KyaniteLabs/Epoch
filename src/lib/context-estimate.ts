@@ -32,6 +32,11 @@
 //      zero, task_type defaults to "feature" and the signal
 //      "task_type_defaulted" is recorded instead of a match signal — this
 //      is the honest "we don't know" case, not a guess dressed up as one.
+//      Before the count, a request verb at the head of the context (after
+//      ticket prefixes) decides the type outright — fix verbs first, then a
+//      fix that is the object of a feature verb ("Add a fix for X"), then
+//      the other categories — and a keyword right after a negation cue
+//      ("no regression") does not count.
 //
 // 2. complexity (1-5, integer): starts at a neutral baseline of 3 and is
 //    nudged by independent signals, each worth +/-1 and clamped to [1, 5]
@@ -108,7 +113,7 @@ const MAX_COMPLEXITY = 5;
 /** Per-category keyword-phrase patterns. Word-boundary anchored, case-insensitive. */
 const TASK_TYPE_PATTERNS: Record<TaskType, RegExp> = {
   bugfix: /\b(bug|bugs|fix|fixes|fixed|fixing|error|errors|exception|crash|crashes|crashed|broken|regression|null ?pointer|npe|stack trace|traceback|failing test|flaky|hotfix|patch)\b/gi,
-  feature: /\b(add|adds|adding|implement|implements|implementing|new feature|feature request|introduce|introduces|support for|enable|enables)\b/gi,
+  feature: /\b(add|adds|adding|implement|implements|implementing|new feature|feature request|introduce|introduces|support for|enable|enables|build|builds|building|create|creates|creating|develop|develops|developing|greenfield|from scratch)\b/gi,
   refactor: /\b(refactor|refactors|refactoring|clean ?up|restructure|restructuring|reorganize|reorganizing|simplify|simplifying|rename|renaming|extract (?:method|function|class)|dedupe|deduplicate)\b/gi,
   migration: /\b(migrate|migrates|migration|migrating|upgrade|upgrades|upgrading|port to|porting|move to|moving to|switch to|switching to|schema change|breaking change|backfill)\b/gi,
   infrastructure: /\b(deploy|deploys|deployment|\bci\b|\bcd\b|pipeline|infra(?:structure)?|docker|kubernetes|k8s|terraform|helm|provision(?:ing)?|dockerfile|github actions|workflow file)\b/gi,
@@ -142,10 +147,22 @@ function countMatches(text: string, pattern: RegExp): number {
 }
 
 function classifyTaskType(context: string): { taskType: TaskType; matched: boolean; signal: string } {
+  // An explicit request verb at the head of the context ("Fix …", "Build …",
+  // "Migrate …") states what is being asked for and outranks incidental keyword
+  // counts elsewhere in the text ("Build … regression evals" is a feature).
+  // Ticket prefixes ("Task:", "- [ ]", "RFC:") are skipped. Fix verbs are
+  // tested first so "Fix the new build step" stays a bugfix, and a fix that is
+  // the object of a feature verb ("Add a fix for the login crash") is a bugfix
+  // too (FIX_OBJECT_REQUEST, SE07-F143).
+  const requested = EXPLICIT_REQUEST.find(([, pattern]) => pattern.test(stripTicketPrefix(context)));
+  if (requested) {
+    return { taskType: requested[0], matched: true, signal: `task_type_matched:${requested[0]}` };
+  }
+
   let best: TaskType = DEFAULT_TASK_TYPE;
   let bestScore = 0;
   for (const type of TASK_TYPES) {
-    const score = countMatches(context, TASK_TYPE_PATTERNS[type]);
+    const score = countSignals(context, TASK_TYPE_PATTERNS[type]);
     if (score > bestScore) {
       bestScore = score;
       best = type;
@@ -155,6 +172,75 @@ function classifyTaskType(context: string): { taskType: TaskType; matched: boole
     return { taskType: DEFAULT_TASK_TYPE, matched: false, signal: "task_type_defaulted" };
   }
   return { taskType: best, matched: true, signal: `task_type_matched:${best}` };
+}
+
+/** Ticket / list prefixes that may sit before the request verb. */
+const TICKET_PREFIX = /^(?:(?:task|todo|request|rfc|ticket|issue|story|epic|goal|feature|bug|ask)\s*[:#-]|[-*•>[\]()\s])*/i;
+function stripTicketPrefix(context: string): string {
+  return context.replace(TICKET_PREFIX, "");
+}
+
+/** Feature-class request verbs, head-of-context only. */
+const FEATURE_REQUEST_VERB =
+  "build(?:s|ing)?|create(?:s|ing)?|develop(?:s|ing)?|implement(?:s|ing)?|add(?:s|ing)?|introduce(?:s|ing)?|new\\s+feature|feature\\s+request|support\\s+for|enable(?:s|ing)?|ship(?:s|ping)?|make(?:s|ing)?";
+
+/**
+ * A fix asked for as the object of a feature-class verb ("Add a fix for the
+ * login crash", "Ship the hotfix for #355"): the deliverable is the fix, so
+ * the request is a bugfix even though the head verb is "add" (SE07-F143).
+ *
+ * Finite by construction, left to right: one head verb, at most
+ * FIX_OBJECT_WINDOW_WORDS object words (determiners and adjectives), the fix
+ * noun, then a complement that closes the noun phrase ("for", "to", "that",
+ * "which", …). The object window admits no preposition, conjunction,
+ * relativizer or negation cue — any of those ends the object before the fix
+ * noun, so the fix is not what the verb asks for:
+ *   "Build a fix notification UI"             feature — fix modifies "notification"
+ *   "Build a video patching feature"          feature — "patching" is not a fix noun
+ *   "Add a setting to disable the fix for …"  feature — the fix sits in a later phrase
+ *   "Add no fix for the crash"                not a request for a fix
+ *   "add a fix"                               left to the keyword count, as before
+ * The evidence signal stays `task_type_matched:bugfix`.
+ */
+const FIX_OBJECT_WINDOW_WORDS = 4;
+const FIX_OBJECT_BLOCKERS =
+  "for|to|of|in|on|at|that|which|who|whom|whose|so|and|or|but|nor|yet|with|without|into|from|by|as|than|" +
+  "then|if|because|since|while|when|where|after|before|over|under|per|via|against|plus|also|instead|" +
+  "rather|except|including|like|no|not|never|nothing|none|zero";
+const FIX_OBJECT_REQUEST = new RegExp(
+  `^(?:${FEATURE_REQUEST_VERB})\\s+(?:(?!(?:${FIX_OBJECT_BLOCKERS})\\b)[\\w'-]+,?\\s+){0,${FIX_OBJECT_WINDOW_WORDS}}` +
+    "\\b(?:bugfix|hotfix|fix|patch)(?:es)?\\s+(?:for|to|that|which|so|in|on|at|against|where|when|before|after|covering|handling)\\b",
+  "i",
+);
+
+/** Request verbs, head-of-context only. Order = precedence. */
+const EXPLICIT_REQUEST: readonly (readonly [TaskType, RegExp])[] = [
+  ["bugfix", /^(?:urgent\s+|quick\s+|hot\s+)?(?:bug\s*fix(?:es|ing)?|fix(?:es|ing|ed)?|hotfix(?:es|ing)?|patch(?:es|ing)?\s+(?:the|a|this|an|our)\b|repair(?:s|ing)?|resolve(?:s|ing)?|debug(?:s|ging)?|work\s+around)\b/i],
+  ["bugfix", FIX_OBJECT_REQUEST],
+  ["migration", /^(?:migrate(?:s|ing)?|upgrade(?:s|ing)?|port(?:s|ing)?|backfill(?:s|ing)?)\b/i],
+  ["infrastructure", /^(?:deploy(?:s|ing|ment)?|provision(?:s|ing)?|set\s+up|setup|configure(?:s|ing)?)\b/i],
+  ["refactor", /^refactor(?:s|ing)?\b/i],
+  ["documentation", /^(?:document(?:s|ing)?|docs?\b|readme\b|write\s+(?:the\s+)?docs)\b/i],
+  ["design", /^(?:redesign(?:s|ing)?|design(?:s|ing)?|mock\s?ups?)\b/i],
+  // Only an ask for tests ("Add tests for …"), never a report ("Tests fail …").
+  ["testing", /^(?:(?:write|add|create|extend|increase|improve|run)\s+(?:(?:a|more|the|our|new|unit|integration|e2e)\s+)*tests?\b|(?:unit|integration|e2e)\s+tests?\b|test coverage\b)/i],
+  ["feature", new RegExp(`^(?:${FEATURE_REQUEST_VERB})\\b`, "i")],
+];
+
+/**
+ * A keyword right after a negation cue ("no regression", "without errors",
+ * "not adding tests") describes what is absent, not the work asked for, and
+ * must not count as a signal for its category.
+ */
+const NEGATED_PREFIX = /\b(?:no|not|without|nothing(?:\s+to)?|never|zero)\s+(?:[\w-]+\s+)?$/i;
+
+function countSignals(text: string, pattern: RegExp): number {
+  let count = 0;
+  for (const match of text.matchAll(pattern)) {
+    if (NEGATED_PREFIX.test(text.slice(Math.max(0, match.index - 32), match.index))) continue;
+    count += 1;
+  }
+  return count;
 }
 
 function classifyComplexity(
