@@ -357,8 +357,24 @@ the hook, the checkout candidates that
 finally npm-global installs. A path that does not resolve
 prints one `epoch-lifecycle-hook: ERROR: …` line and appends a `hook_failed`
 entry to `~/.epoch/agent-lifecycle.log`; it never fails silently and never
-breaks the agent session. `node scripts/epoch-lifecycle-hook.mjs --check`
-prints `<resolved path> <version>` or exits non-zero.
+breaks the agent session.
+
+Before it runs anything, the hook verifies the resolved runtime. Its own
+files — `package.json` and everything under `dist/` — must match the
+`@kyanitelabs/epoch` version pinned in the script, byte for byte (sha256), and
+must be owned by the current user and not writable by group or others; so
+must every directory from the package root up to `/`, which may also be owned
+by root. The dependency trees the CLI resolves from — every `node_modules` on
+the path from the package root up to `/` that exists — are custody-checked
+the same way (owner and mode, symlinks followed), but their bytes are **not**
+pinned or hashed: a dependency file the current user can write is not
+detected. An install that fails any check is refused by name, both here and
+under `EPOCH_BIN`, with no fallback.
+
+`node scripts/epoch-lifecycle-hook.mjs --check` prints `<resolved path>
+<version>`, then one line stating what was verified and one line per
+dependency tree checked, and exits 0; it exits non-zero when nothing valid
+resolves.
 
 `scripts/configure-mac-mini-telemetry.sh` runs both checks at setup time and
 the hook appends `session_started` / `session_recorded` events to
