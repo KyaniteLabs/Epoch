@@ -108,7 +108,7 @@ const MAX_COMPLEXITY = 5;
 /** Per-category keyword-phrase patterns. Word-boundary anchored, case-insensitive. */
 const TASK_TYPE_PATTERNS: Record<TaskType, RegExp> = {
   bugfix: /\b(bug|bugs|fix|fixes|fixed|fixing|error|errors|exception|crash|crashes|crashed|broken|regression|null ?pointer|npe|stack trace|traceback|failing test|flaky|hotfix|patch)\b/gi,
-  feature: /\b(add|adds|adding|implement|implements|implementing|new feature|feature request|introduce|introduces|support for|enable|enables)\b/gi,
+  feature: /\b(add|adds|adding|implement|implements|implementing|new feature|feature request|introduce|introduces|support for|enable|enables|build|builds|building|create|creates|creating|develop|develops|developing|greenfield|from scratch)\b/gi,
   refactor: /\b(refactor|refactors|refactoring|clean ?up|restructure|restructuring|reorganize|reorganizing|simplify|simplifying|rename|renaming|extract (?:method|function|class)|dedupe|deduplicate)\b/gi,
   migration: /\b(migrate|migrates|migration|migrating|upgrade|upgrades|upgrading|port to|porting|move to|moving to|switch to|switching to|schema change|breaking change|backfill)\b/gi,
   infrastructure: /\b(deploy|deploys|deployment|\bci\b|\bcd\b|pipeline|infra(?:structure)?|docker|kubernetes|k8s|terraform|helm|provision(?:ing)?|dockerfile|github actions|workflow file)\b/gi,
@@ -142,10 +142,20 @@ function countMatches(text: string, pattern: RegExp): number {
 }
 
 function classifyTaskType(context: string): { taskType: TaskType; matched: boolean; signal: string } {
+  // An explicit request verb at the head of the context ("Fix …", "Build …",
+  // "Migrate …") states what is being asked for and outranks incidental keyword
+  // counts elsewhere in the text ("Build … regression evals" is a feature).
+  // Ticket prefixes ("Task:", "- [ ]", "RFC:") are skipped. Fix verbs are
+  // tested first so "Fix the new build step" stays a bugfix.
+  const requested = EXPLICIT_REQUEST.find(([, pattern]) => pattern.test(stripTicketPrefix(context)));
+  if (requested) {
+    return { taskType: requested[0], matched: true, signal: `task_type_matched:${requested[0]}` };
+  }
+
   let best: TaskType = DEFAULT_TASK_TYPE;
   let bestScore = 0;
   for (const type of TASK_TYPES) {
-    const score = countMatches(context, TASK_TYPE_PATTERNS[type]);
+    const score = countSignals(context, TASK_TYPE_PATTERNS[type]);
     if (score > bestScore) {
       bestScore = score;
       best = type;
@@ -155,6 +165,41 @@ function classifyTaskType(context: string): { taskType: TaskType; matched: boole
     return { taskType: DEFAULT_TASK_TYPE, matched: false, signal: "task_type_defaulted" };
   }
   return { taskType: best, matched: true, signal: `task_type_matched:${best}` };
+}
+
+/** Ticket / list prefixes that may sit before the request verb. */
+const TICKET_PREFIX = /^(?:(?:task|todo|request|rfc|ticket|issue|story|epic|goal|feature|bug|ask)\s*[:#-]|[-*•>[\]()\s])*/i;
+function stripTicketPrefix(context: string): string {
+  return context.replace(TICKET_PREFIX, "");
+}
+
+/** Request verbs, head-of-context only. Order = precedence. */
+const EXPLICIT_REQUEST: readonly (readonly [TaskType, RegExp])[] = [
+  ["bugfix", /^(?:urgent\s+|quick\s+|hot\s+)?(?:bug\s*fix(?:es|ing)?|fix(?:es|ing|ed)?|hotfix(?:es|ing)?|patch(?:es|ing)?\s+(?:the|a|this|an|our)\b|repair(?:s|ing)?|resolve(?:s|ing)?|debug(?:s|ging)?|work\s+around)\b/i],
+  ["migration", /^(?:migrate(?:s|ing)?|upgrade(?:s|ing)?|port(?:s|ing)?|backfill(?:s|ing)?)\b/i],
+  ["infrastructure", /^(?:deploy(?:s|ing|ment)?|provision(?:s|ing)?|set\s+up|setup|configure(?:s|ing)?)\b/i],
+  ["refactor", /^refactor(?:s|ing)?\b/i],
+  ["documentation", /^(?:document(?:s|ing)?|docs?\b|readme\b|write\s+(?:the\s+)?docs)\b/i],
+  ["design", /^(?:redesign(?:s|ing)?|design(?:s|ing)?|mock\s?ups?)\b/i],
+  // Only an ask for tests ("Add tests for …"), never a report ("Tests fail …").
+  ["testing", /^(?:(?:write|add|create|extend|increase|improve|run)\s+(?:(?:a|more|the|our|new|unit|integration|e2e)\s+)*tests?\b|(?:unit|integration|e2e)\s+tests?\b|test coverage\b)/i],
+  ["feature", /^(?:build(?:s|ing)?|create(?:s|ing)?|develop(?:s|ing)?|implement(?:s|ing)?|add(?:s|ing)?|introduce(?:s|ing)?|new\s+feature|feature\s+request|support\s+for|enable(?:s|ing)?|ship(?:s|ping)?|make(?:s|ing)?)\b/i],
+];
+
+/**
+ * A keyword right after a negation cue ("no regression", "without errors",
+ * "not adding tests") describes what is absent, not the work asked for, and
+ * must not count as a signal for its category.
+ */
+const NEGATED_PREFIX = /\b(?:no|not|without|nothing(?:\s+to)?|never|zero)\s+(?:[\w-]+\s+)?$/i;
+
+function countSignals(text: string, pattern: RegExp): number {
+  let count = 0;
+  for (const match of text.matchAll(pattern)) {
+    if (NEGATED_PREFIX.test(text.slice(Math.max(0, match.index - 32), match.index))) continue;
+    count += 1;
+  }
+  return count;
 }
 
 function classifyComplexity(

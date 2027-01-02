@@ -418,6 +418,7 @@ describe("CLI tests", () => {
 				iterations: 100,
 				seed: 7,
 				target_hours: 24,
+				unit: "days", // --unit default is handed over explicitly, like pert-estimate's
 			});
 		});
 

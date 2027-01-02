@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### fixed: `pert_estimate` accepts `--unit minutes` end to end, calibrated in hours (#355)
+
+- `pert-estimate --unit minutes` is accepted by the CLI, REST and MCP surfaces and every read path (ledger, calibration factors, coverage, dashboard, feedback analytics) converts through the one table in `lib/units.ts`: minutes = 1/60 hour exactly, days = 8 h, weeks = 40 h, months = 160 h.
+- Why: a 26/38/70-minute estimate used to come back as a 0.75-hour PERT result with no `unit_suspect` flag. It now returns 41.33 minutes (σ 7.33, σ² 53.78) and the hour-denominated ledger stays unchanged.
+- `site/openapi.json` and the llms docs list `minutes` as a valid unit.
+
+### fixed: explicit `--unit` for the schedule tools, `estimatedCost` removed, greener classification (#356)
+
+- `monte-carlo-schedule` and `critical-path` take `--unit minutes|hours|days|weeks|months` (default `days`, an 8-hour working day, so existing callers see the same numbers). Every task duration and the p10–p95 / `total_duration` / `slack_per_task` outputs are in that unit; `estimatedHours`, `estimatedTokens`, `estimatedTokenCost` and `target_hours` stay working hours / tokens and are converted once through `lib/units.ts`. Hour inputs are no longer multiplied by 8.
+- **Removed:** `estimatedCost` in `monte_carlo_schedule` output. Deprecated in 0.9 as a mislabelled copy of `estimatedTokens` (a token count, not USD), it is no longer emitted and has no alias; read `estimatedTokens`.
+- `estimate-from-context`: an explicit request verb at the head of the context ("Build …", "Fix …", "Migrate …") decides the task type over incidental keyword counts, build / create / develop / greenfield are feature signals, and a keyword right after a negation ("no regression", "without errors") no longer counts. "Build single-segment video patching for greenfield YouTube app. No regression …" is a feature; "Apply the patch for CVE-… to the verifier" and "Fix the new build step" stay bugfixes.
+- Why: the schedule tools hard-coded an 8-hour day while the shared schema already knew five units, and the classifier scored one negated "regression" above a greenfield build request.
+
 ## [0.9.0] - 2026-12-30
 
 The Hermes plugin's calibration release: a redesigned Desktop page that reads Kanban through Hermes' public plugin surface, plus the benchmark and lifecycle fixes below.

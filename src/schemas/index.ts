@@ -318,7 +318,7 @@ const taskSchema = z.object({
   duration: z
     .coerce.number()
     .positive()
-    .describe("Estimated task duration in days."),
+    .describe("Estimated task duration, in the schedule's unit (default days = 8 working hours)."),
   predecessors: z
     .array(z.string().describe("Name of a preceding task that must finish first."))
     .describe(
@@ -332,6 +332,9 @@ export const criticalPathSchema = z.object({
     .min(1)
     .max(TASK_ARRAY_LIMIT, { error: `tasks must contain at most ${TASK_ARRAY_LIMIT} tasks per call. Split very large graphs into phases.` })
     .describe("All tasks in the project graph. Each task must have a unique name."),
+  unit: timeUnitEnum
+    .default("days")
+    .describe("Time unit of every task duration and of total_duration / slack_per_task (default days = 8 working hours; minutes = 1/60 h, weeks = 40 h, months = 160 h). estimatedHours is always working hours."),
   task_type: taskTypeEnum
     .describe("Optional task type for feedback matching.")
     .optional(),
@@ -414,6 +417,12 @@ export const monteCarloSchema = z.object({
     .boolean()
     .optional()
     .describe("When true, also return the simulated distribution (20 bin edges and counts in days, plus the P50/P90 bins) so a client can draw the chart."),
+  unit: z
+    .enum(TIME_UNITS)
+    .default("days")
+    .describe(
+      "Time unit of every task duration and of the p10–p95 outputs (default days = 8 working hours; minutes = 1/60 h, weeks = 40 h, months = 160 h). estimatedHours, estimatedTokens and target_hours are always working hours / tokens; riskEvents impactDays stays in 8-hour days.",
+    ),
   task_type: taskTypeEnum
     .describe("Optional task type for feedback matching. Enables per-task-type accuracy tracking.")
     .optional(),

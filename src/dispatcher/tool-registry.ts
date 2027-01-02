@@ -294,10 +294,11 @@ const criticalPathOutput = {
   type: "object",
   properties: {
     critical_path: { type: "array", items: { type: "string" } },
-    slack_per_task: { type: "object", additionalProperties: { type: "number" } },
-    total_duration: { type: "number" },
+    slack_per_task: { type: "object", additionalProperties: { type: "number" }, description: "Slack per task, in the request's unit (default days)" },
+    total_duration: { type: "number", description: "Total project duration, in the request's unit (default days = 8 working hours)" },
     merge_bias_adjustment: { type: "number" },
-    estimatedHours: { type: "number", description: "Total duration in hours (total_duration × 8)" },
+    unit: { type: "string", enum: [...TIME_UNITS], description: "Time unit of total_duration and slack_per_task (default days)" },
+    estimatedHours: { type: "number", description: "Total duration in working hours (total_duration × hours per unit; days = 8h)" },
     estimatedTokenCost: { type: "number", description: "Estimated token cost (50k tokens/hour × estimatedHours)" },
   },
 } satisfies Record<string, unknown>;
@@ -305,16 +306,17 @@ const criticalPathOutput = {
 const monteCarloOutput = {
   type: "object",
   properties: {
-    p10: { type: "string", description: "10th percentile (optimistic)" },
-    p50: { type: "string", description: "50th percentile (median)" },
-    p80: { type: "string", description: "80th percentile" },
-    p90: { type: "string", description: "90th percentile" },
-    p95: { type: "string", description: "95th percentile (conservative)" },
+    unit: { type: "string", enum: [...TIME_UNITS], description: "Time unit of p10–p95, riskEvents impact and distribution (default days = 8 working hours)" },
+    p10: { type: "string", description: "10th percentile (optimistic), in unit" },
+    p50: { type: "string", description: "50th percentile (median), in unit" },
+    p80: { type: "string", description: "80th percentile, in unit" },
+    p90: { type: "string", description: "90th percentile, in unit" },
+    p95: { type: "string", description: "95th percentile (conservative), in unit" },
     criticalPathProbability: {
       type: ["number", "null"],
       description: "P(total <= target_hours) when a target_hours deadline was supplied; null otherwise (never a fabricated probability)",
     },
-    targetHours: { type: "number", description: "The caller-supplied deadline in hours the probability was computed against, when supplied" },
+    targetHours: { type: "number", description: "The caller-supplied deadline in working hours the probability was computed against, when supplied" },
     converged: { type: "boolean", description: "Whether p50 converged between iteration halves" },
     riskEvents: {
       type: "array",
@@ -323,14 +325,13 @@ const monteCarloOutput = {
         properties: {
           description: { type: "string" },
           probability: { type: "number" },
-          impactDays: { type: "number" },
+          impactDays: { type: "number", description: "Expected schedule impact per task, always in 8-hour days" },
         },
       },
     },
     humanReadable: { type: "string", description: "Human-readable summary" },
-    estimatedHours: { type: "number", description: "Median estimate in hours (p50 × 8)" },
-    estimatedTokens: { type: "number", description: "Rough AI token budget at p50 (50k tokens/hour × estimatedHours). A token count, not money." },
-    estimatedCost: { type: "number", deprecated: true, description: "Deprecated, removed in 0.9: same value as estimatedTokens. A token count despite the name, not USD. Use estimatedTokens." },
+    estimatedHours: { type: "number", description: "Median estimate in working hours (p50 × hours per unit; days = 8h)" },
+    estimatedTokens: { type: "number", description: "Rough AI token budget at p50 (50k tokens/hour × estimatedHours). A token count, not money. The deprecated estimatedCost alias was removed in 0.9." },
     feedbackRef: feedbackRefField,
     distribution: {
       type: "object",
@@ -540,7 +541,7 @@ const monteCarloTargetSchema = monteCarloSchema.extend({
     .positive()
     .optional()
     .describe(
-      "Optional deadline in working hours (task durations are in 8-hour days). When supplied, criticalPathProbability reports P(total <= target_hours); when omitted it is null instead of a fabricated value.",
+      "Optional deadline in working hours, independent of the schedule's time unit. When supplied, criticalPathProbability reports P(total <= target_hours); when omitted it is null instead of a fabricated value.",
     ),
 });
 
@@ -884,12 +885,12 @@ and returns required sprints with pessimistic estimate based on velocity varianc
     `Compute critical path with merge-bias adjustment for project schedules.
 
 Performs forward/backward pass to identify critical tasks and slack.
-Applies merge bias: tasks with >2 predecessors get 5% duration increase per extra predecessor. Returns the critical path, task slack, and project duration. Use when sequencing dependent tasks to find the longest path and available slack.`,
+Applies merge bias: tasks with >2 predecessors get 5% duration increase per extra predecessor. Returns the critical path, task slack, and project duration. Durations are in \`unit\` (default days = 8 working hours; pass unit "hours" or "minutes" for finer-grained tasks). Use when sequencing dependent tasks to find the longest path and available slack.`,
     criticalPathSchema,
     criticalPathOutput,
     (input) => {
       const p = criticalPathSchema.parse(input);
-      return criticalPath(p.tasks);
+      return criticalPath(p.tasks, p.unit);
     },
   ),
 
@@ -902,8 +903,8 @@ Applies merge bias: tasks with >2 predecessors get 5% duration increase per extr
 
 Samples task durations from triangular distributions and returns P10/P50/P80/P95
 completion estimates with identified risk events. Use seed for reproducible results.
-Supply target_hours (working hours; durations are 8-hour days) to get
-criticalPathProbability = P(total <= target_hours); without it that field is null.`,
+Task durations and the percentiles are in \`unit\` (minutes|hours|days|weeks|months; default days = 8 working hours, so pass unit "hours" for hour-grained tasks — hour inputs are never multiplied by 8). estimatedHours, estimatedTokens and target_hours are always working hours / tokens.
+Supply target_hours (working hours) to get criticalPathProbability = P(total <= target_hours); without it that field is null.`,
     monteCarloTargetSchema,
     monteCarloOutput,
     (input) => {
@@ -942,19 +943,19 @@ criticalPathProbability = P(total <= target_hours); without it that field is nul
           ok: false as const,
           error: {
             isError: true as const,
-            message: "Summed task durations overflow a finite number of days; the simulation cannot produce meaningful percentiles.",
+            message: "Summed task durations overflow a finite number; the simulation cannot produce meaningful percentiles.",
             retryHint: "Use realistic durations in days (for example optimistic 1, most_likely 3, pessimistic 8).",
           },
         };
       }
-      const data = monteCarloSim(tasks, p.iterations, p.seed, p.target_hours);
-      if (!Number.isFinite(data.estimatedHours) || !Number.isFinite(data.estimatedCost)) {
+      const data = monteCarloSim(tasks, p.iterations, p.seed, p.target_hours, p.unit);
+      if (!Number.isFinite(data.estimatedHours) || !Number.isFinite(data.estimatedTokens)) {
         return {
           ok: false as const,
           error: {
             isError: true as const,
-            message: "Simulation produced a non-finite estimate (durations too large to convert to hours).",
-            retryHint: "Use realistic durations in days (for example optimistic 1, most_likely 3, pessimistic 8).",
+            message: `Simulation produced a non-finite estimate (durations too large to convert from ${p.unit} to hours).`,
+            retryHint: "Use realistic durations (for example optimistic 1, most_likely 3, pessimistic 8).",
           },
         };
       }

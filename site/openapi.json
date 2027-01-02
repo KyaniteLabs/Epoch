@@ -1590,7 +1590,7 @@
     "/v1/tools/critical_path": {
       "post": {
         "operationId": "critical_path",
-        "summary": "Compute critical path with merge-bias adjustment for project schedules.\n\nPerforms forward/backward pass to identify critical tasks and slack.\nApplies merge bias: tasks with >2 predecessors get 5% duration increase per extra predecessor. Returns the critical path, task slack, and project duration. Use when sequencing dependent tasks to find the longest path and available slack.",
+        "summary": "Compute critical path with merge-bias adjustment for project schedules.\n\nPerforms forward/backward pass to identify critical tasks and slack.\nApplies merge bias: tasks with >2 predecessors get 5% duration increase per extra predecessor. Returns the critical path, task slack, and project duration. Durations are in `unit` (default days = 8 working hours; pass unit \"hours\" or \"minutes\" for finer-grained tasks). Use when sequencing dependent tasks to find the longest path and available slack.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1613,7 +1613,7 @@
                         "duration": {
                           "type": "number",
                           "exclusiveMinimum": 0,
-                          "description": "Estimated task duration in days."
+                          "description": "Estimated task duration, in the schedule's unit (default days = 8 working hours)."
                         },
                         "predecessors": {
                           "type": "array",
@@ -1631,6 +1631,18 @@
                       ]
                     },
                     "description": "All tasks in the project graph. Each task must have a unique name."
+                  },
+                  "unit": {
+                    "default": "days",
+                    "description": "Time unit of every task duration and of total_duration / slack_per_task (default days = 8 working hours; minutes = 1/60 h, weeks = 40 h, months = 160 h). estimatedHours is always working hours.",
+                    "type": "string",
+                    "enum": [
+                      "minutes",
+                      "hours",
+                      "days",
+                      "weeks",
+                      "months"
+                    ]
                   },
                   "task_type": {
                     "type": "string",
@@ -1698,17 +1710,30 @@
                               "type": "object",
                               "additionalProperties": {
                                 "type": "number"
-                              }
+                              },
+                              "description": "Slack per task, in the request's unit (default days)"
                             },
                             "total_duration": {
-                              "type": "number"
+                              "type": "number",
+                              "description": "Total project duration, in the request's unit (default days = 8 working hours)"
                             },
                             "merge_bias_adjustment": {
                               "type": "number"
                             },
+                            "unit": {
+                              "type": "string",
+                              "enum": [
+                                "minutes",
+                                "hours",
+                                "days",
+                                "weeks",
+                                "months"
+                              ],
+                              "description": "Time unit of total_duration and slack_per_task (default days)"
+                            },
                             "estimatedHours": {
                               "type": "number",
-                              "description": "Total duration in hours (total_duration × 8)"
+                              "description": "Total duration in working hours (total_duration × hours per unit; days = 8h)"
                             },
                             "estimatedTokenCost": {
                               "type": "number",
@@ -1762,7 +1787,7 @@
     "/v1/tools/monte_carlo_schedule": {
       "post": {
         "operationId": "monte_carlo_schedule",
-        "summary": "Run Monte Carlo simulation for probabilistic schedule risk analysis.\n\nSamples task durations from triangular distributions and returns P10/P50/P80/P95\ncompletion estimates with identified risk events. Use seed for reproducible results.\nSupply target_hours (working hours; durations are 8-hour days) to get\ncriticalPathProbability = P(total <= target_hours); without it that field is null.",
+        "summary": "Run Monte Carlo simulation for probabilistic schedule risk analysis.\n\nSamples task durations from triangular distributions and returns P10/P50/P80/P95\ncompletion estimates with identified risk events. Use seed for reproducible results.\nTask durations and the percentiles are in `unit` (minutes|hours|days|weeks|months; default days = 8 working hours, so pass unit \"hours\" for hour-grained tasks — hour inputs are never multiplied by 8). estimatedHours, estimatedTokens and target_hours are always working hours / tokens.\nSupply target_hours (working hours) to get criticalPathProbability = P(total <= target_hours); without it that field is null.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1824,6 +1849,18 @@
                     "description": "When true, also return the simulated distribution (20 bin edges and counts in days, plus the P50/P90 bins) so a client can draw the chart.",
                     "type": "boolean"
                   },
+                  "unit": {
+                    "default": "days",
+                    "description": "Time unit of every task duration and of the p10–p95 outputs (default days = 8 working hours; minutes = 1/60 h, weeks = 40 h, months = 160 h). estimatedHours, estimatedTokens and target_hours are always working hours / tokens; riskEvents impactDays stays in 8-hour days.",
+                    "type": "string",
+                    "enum": [
+                      "minutes",
+                      "hours",
+                      "days",
+                      "weeks",
+                      "months"
+                    ]
+                  },
                   "task_type": {
                     "type": "string",
                     "enum": [
@@ -1854,7 +1891,7 @@
                     "description": "Optional session identifier (minted by a calling agent/hook) used to deduplicate repeated estimate calls for the same task within a session."
                   },
                   "target_hours": {
-                    "description": "Optional deadline in working hours (task durations are in 8-hour days). When supplied, criticalPathProbability reports P(total <= target_hours); when omitted it is null instead of a fabricated value.",
+                    "description": "Optional deadline in working hours, independent of the schedule's time unit. When supplied, criticalPathProbability reports P(total <= target_hours); when omitted it is null instead of a fabricated value.",
                     "type": "number",
                     "exclusiveMinimum": 0
                   }
@@ -1885,25 +1922,36 @@
                         "data": {
                           "type": "object",
                           "properties": {
+                            "unit": {
+                              "type": "string",
+                              "enum": [
+                                "minutes",
+                                "hours",
+                                "days",
+                                "weeks",
+                                "months"
+                              ],
+                              "description": "Time unit of p10–p95, riskEvents impact and distribution (default days = 8 working hours)"
+                            },
                             "p10": {
                               "type": "string",
-                              "description": "10th percentile (optimistic)"
+                              "description": "10th percentile (optimistic), in unit"
                             },
                             "p50": {
                               "type": "string",
-                              "description": "50th percentile (median)"
+                              "description": "50th percentile (median), in unit"
                             },
                             "p80": {
                               "type": "string",
-                              "description": "80th percentile"
+                              "description": "80th percentile, in unit"
                             },
                             "p90": {
                               "type": "string",
-                              "description": "90th percentile"
+                              "description": "90th percentile, in unit"
                             },
                             "p95": {
                               "type": "string",
-                              "description": "95th percentile (conservative)"
+                              "description": "95th percentile (conservative), in unit"
                             },
                             "criticalPathProbability": {
                               "type": [
@@ -1914,7 +1962,7 @@
                             },
                             "targetHours": {
                               "type": "number",
-                              "description": "The caller-supplied deadline in hours the probability was computed against, when supplied"
+                              "description": "The caller-supplied deadline in working hours the probability was computed against, when supplied"
                             },
                             "converged": {
                               "type": "boolean",
@@ -1932,7 +1980,8 @@
                                     "type": "number"
                                   },
                                   "impactDays": {
-                                    "type": "number"
+                                    "type": "number",
+                                    "description": "Expected schedule impact per task, always in 8-hour days"
                                   }
                                 }
                               }
@@ -1943,16 +1992,11 @@
                             },
                             "estimatedHours": {
                               "type": "number",
-                              "description": "Median estimate in hours (p50 × 8)"
+                              "description": "Median estimate in working hours (p50 × hours per unit; days = 8h)"
                             },
                             "estimatedTokens": {
                               "type": "number",
-                              "description": "Rough AI token budget at p50 (50k tokens/hour × estimatedHours). A token count, not money."
-                            },
-                            "estimatedCost": {
-                              "type": "number",
-                              "deprecated": true,
-                              "description": "Deprecated, removed in 0.9: same value as estimatedTokens. A token count despite the name, not USD. Use estimatedTokens."
+                              "description": "Rough AI token budget at p50 (50k tokens/hour × estimatedHours). A token count, not money. The deprecated estimatedCost alias was removed in 0.9."
                             },
                             "feedbackRef": {
                               "type": "string",

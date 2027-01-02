@@ -139,7 +139,8 @@ export const TOOL_COMMANDS: readonly ToolCommandSpec[] = [
 		tool: "critical_path",
 		description: "Computes the critical path through a task graph with merge-bias adjustment.",
 		options: [
-			{ flags: "--tasks <json>", description: "Task array as JSON", key: "tasks", required: true, after: "json", include: "always" },
+			{ flags: "--tasks <json>", description: "Task array as JSON; durations are in --unit", key: "tasks", required: true, after: "json", include: "always" },
+			{ flags: "--unit <unit>", description: "Time unit for every task duration and for total_duration/slack (minutes|hours|days|weeks|months; default days = 8 working hours). estimatedHours is always working hours.", key: "unit", defaultValue: "days", include: "always" },
 		],
 	},
 	{
@@ -147,11 +148,12 @@ export const TOOL_COMMANDS: readonly ToolCommandSpec[] = [
 		tool: "monte_carlo_schedule",
 		description: "Runs a Monte Carlo simulation on a task list with three-point estimates.",
 		options: [
-			{ flags: "--tasks <json>", description: "Task array as JSON", key: "tasks", required: true, after: "json", include: "always" },
+			{ flags: "--tasks <json>", description: "Task array as JSON; optimistic/most_likely/pessimistic are in --unit", key: "tasks", required: true, after: "json", include: "always" },
+			{ flags: "--unit <unit>", description: "Time unit for task durations and the p10-p95 outputs (minutes|hours|days|weeks|months; default days = 8 working hours, so hour inputs are NOT multiplied by 8). estimatedHours/estimatedTokens stay hours/tokens.", key: "unit", defaultValue: "days", include: "always" },
 			{ flags: "--iterations <n>", description: "Number of simulation iterations", key: "iterations", parse: "float" },
 			{ flags: "--seed <n>", description: "Integer seed for reproducible results (default: 42)", key: "seed", parse: "int" },
-			{ flags: "--target-hours <h>", description: "Deadline in working hours; reports P(total <= target)", key: "target_hours", parse: "float" },
-			{ flags: "--distribution", description: "Also return the histogram data (bin edges and counts) in the JSON", key: "distribution", include: "truthy" },
+			{ flags: "--target-hours <h>", description: "Deadline in working hours (independent of --unit); reports P(total <= target)", key: "target_hours", parse: "float" },
+			{ flags: "--distribution", description: "Also return the histogram data (bin edges and counts, in --unit) in the JSON", key: "distribution", include: "truthy" },
 		],
 	},
 	{

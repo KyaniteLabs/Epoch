@@ -248,7 +248,7 @@ export function cocomoEstimate(params: {
   };
 }
 
-export function criticalPath(tasks: CpmTask[]): ToolResult<CpmResult> {
+export function criticalPath(tasks: CpmTask[], unit: TimeUnit = "days"): ToolResult<CpmResult> {
   if (tasks.length === 0) {
     return {
       ok: false,
@@ -389,8 +389,10 @@ export function criticalPath(tasks: CpmTask[]): ToolResult<CpmResult> {
       slack_per_task: slackPerTask,
       total_duration: Math.round(totalDuration * 100) / 100,
       merge_bias_adjustment: Math.round(totalMergeBias * 100) / 100,
-      estimatedHours: Math.round(totalDuration * 8 * 100) / 100,
-      estimatedTokenCost: Math.round(totalDuration * 8 * 50000 * 100) / 100,
+      // Durations are in `unit`; hours and tokens are converted once, here.
+      unit,
+      estimatedHours: Math.round(totalDuration * estimateUnitToHours(1, unit) * 100) / 100,
+      estimatedTokenCost: Math.round(totalDuration * estimateUnitToHours(1, unit) * 50000 * 100) / 100,
     },
   };
 }
@@ -450,11 +452,19 @@ export function monteCarloSim(
   iterations: number,
   seed?: number,
   targetHours?: number,
+  unit: TimeUnit = "days",
 ): MonteCarloResult {
+  // Working hours per task unit (minutes=1/60, hours=1, days=8, weeks=40,
+  // months=160; see lib/units.ts). The simulation itself is unit-agnostic —
+  // it samples the numbers it is given — so every conversion happens once,
+  // at an output boundary. An hour-denominated schedule is therefore never
+  // inflated by the 8-hour day factor, and target_hours (always working
+  // hours) is compared independently of the task unit.
+  const hoursPerUnit = estimateUnitToHours(1, unit);
   if (tasks.length === 0) {
     return {
       p10: "0", p50: "0", p80: "0", p90: "0", p95: "0",
-      estimatedHours: 0, estimatedTokens: 0, estimatedCost: 0, converged: false,
+      estimatedHours: 0, estimatedTokens: 0, unit, converged: false,
       criticalPathProbability: null,
       riskEvents: [{ description: "Task list must not be empty.", probability: 1, impactDays: 0 }],
       humanReadable: "Error: Provide at least one task for Monte Carlo simulation.",
@@ -463,7 +473,7 @@ export function monteCarloSim(
   if (iterations <= 0) {
     return {
       p10: "0", p50: "0", p80: "0", p90: "0", p95: "0",
-      estimatedHours: 0, estimatedTokens: 0, estimatedCost: 0, converged: false,
+      estimatedHours: 0, estimatedTokens: 0, unit, converged: false,
       criticalPathProbability: null,
       riskEvents: [{ description: "Iterations must be >= 1.", probability: 1, impactDays: 0 }],
       humanReadable: "Error: Iterations must be a positive number.",
@@ -472,10 +482,10 @@ export function monteCarloSim(
   if (targetHours !== undefined && !(Number.isFinite(targetHours) && targetHours > 0)) {
     return {
       p10: "0", p50: "0", p80: "0", p90: "0", p95: "0",
-      estimatedHours: 0, estimatedTokens: 0, estimatedCost: 0, converged: false,
+      estimatedHours: 0, estimatedTokens: 0, unit, converged: false,
       criticalPathProbability: null,
       riskEvents: [{
-        description: `target_hours (${String(targetHours)}) must be a positive, finite number of hours (task durations are in 8-hour days).`,
+        description: `target_hours (${String(targetHours)}) must be a positive, finite number of hours (task durations are in ${unit}).`,
         probability: 1,
         impactDays: 0,
       }],
@@ -486,7 +496,7 @@ export function monteCarloSim(
     if (!(task.optimistic <= task.mostLikely && task.mostLikely <= task.pessimistic)) {
       return {
         p10: "0", p50: "0", p80: "0", p90: "0", p95: "0",
-        estimatedHours: 0, estimatedTokens: 0, estimatedCost: 0, converged: false,
+        estimatedHours: 0, estimatedTokens: 0, unit, converged: false,
         criticalPathProbability: null,
         riskEvents: [{
           description: `Invalid estimates for task "${task.name}": optimistic (${task.optimistic}) must be <= mostLikely (${task.mostLikely}) <= pessimistic (${task.pessimistic}).`,
@@ -547,7 +557,7 @@ export function monteCarloSim(
     .map(([task, { count, excessSum }]) => ({
       description: `Task "${task}" exceeded 1.5x PERT expected in ${Math.round(count / iterations * 100)}% of simulations`,
       probability: Math.round(count / iterations * 100) / 100,
-      impactDays: Math.round((excessSum / iterations) * 100) / 100,
+      impactDays: Math.round((excessSum / iterations) * hoursPerUnit / 8 * 100) / 100,
     }));
 
   const p50Val = p(0.5);
@@ -557,8 +567,9 @@ export function monteCarloSim(
   // fabricated ~0.80 (which was P(X <= p80(X)) — a tautology by construction).
   let criticalPathProbability: number | null = null;
   if (targetHours !== undefined) {
-    const targetDays = targetHours / 8; // task durations are 8-hour days
-    const metCount = durations.filter((d) => d <= targetDays).length;
+    // target_hours is always working hours; compare it in the task unit.
+    const targetInUnit = targetHours / hoursPerUnit;
+    const metCount = durations.filter((d) => d <= targetInUnit).length;
     criticalPathProbability = Math.round((metCount / iterations) * 100) / 100;
   }
 
@@ -574,21 +585,21 @@ export function monteCarloSim(
     : "";
 
   const result: MonteCarloResult = {
+    unit,
     p10: String(Math.round(p(0.1) * 100) / 100),
     p50: String(Math.round(p50Val * 100) / 100),
     p80: String(Math.round(p(0.8) * 100) / 100),
     p90: String(Math.round(p(0.9) * 100) / 100),
     p95: String(Math.round(p(0.95) * 100) / 100),
-    estimatedHours: Math.round(p50Val * 8 * 100) / 100,
-    estimatedTokens: Math.round(p50Val * 8 * 50000),
-    estimatedCost: Math.round(p50Val * 8 * 50000 * 100) / 100,
+    estimatedHours: Math.round(p50Val * hoursPerUnit * 100) / 100,
+    estimatedTokens: Math.round(p50Val * hoursPerUnit * 50000),
     criticalPathProbability,
     ...(targetHours !== undefined && { targetHours }),
     converged,
     riskEvents,
-    humanReadable: `Monte Carlo simulation (${iterations} ${iterations === 1 ? "iteration" : "iterations"}): Optimistic (p10): ${String(Math.round(p(0.1) * 100) / 100)} days. Median (p50): ${String(Math.round(p50Val * 100) / 100)} days. P90: ${String(Math.round(p(0.9) * 100) / 100)} days. Conservative (p95): ${String(Math.round(p(0.95) * 100) / 100)} days.${probabilityLine}`,
+    humanReadable: `Monte Carlo simulation (${iterations} ${iterations === 1 ? "iteration" : "iterations"}): Optimistic (p10): ${String(Math.round(p(0.1) * 100) / 100)} ${unit}. Median (p50): ${String(Math.round(p50Val * 100) / 100)} ${unit}. P90: ${String(Math.round(p(0.9) * 100) / 100)} ${unit}. Conservative (p95): ${String(Math.round(p(0.95) * 100) / 100)} ${unit}.${probabilityLine}`,
   };
-  captureHistogram(result, durations, p50Val, p(0.9), seed ?? 42);
+  captureHistogram(result, durations, p50Val, p(0.9), seed ?? 42, unit);
   return result;
 }
 
