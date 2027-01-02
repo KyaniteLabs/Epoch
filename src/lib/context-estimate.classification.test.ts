@@ -78,3 +78,71 @@ describe("classifyContext — explicit request and negation (#356.3)", () => {
     }
   });
 });
+
+describe("classifyContext — a fix asked for as the object of a feature verb (SE07-F143)", () => {
+  it("the five measured regressions are bugfixes again", () => {
+    for (const context of [
+      "Add a fix for login crash",
+      "Implement a fix for broken auth",
+      "Ship a fix for issue #355",
+      "Make a fix for timeouts",
+      "Create a fix for memory leak",
+    ]) {
+      const r = classifyContext(context);
+      expect(r.taskType, context).toBe("bugfix");
+      expect(r.signals[0], context).toBe("task_type_matched:bugfix");
+    }
+  });
+
+  it.each([
+    "Fix login crash",
+    "Add a hotfix for the login crash",
+    "Implement a bugfix for the timeout in the uploader",
+    "Create a patch for issue #355",
+    "Add a quick fix to the auth flow",
+    "Ship a fix that handles empty input",
+    "Add a login crash fix for the uploader",
+    "Add a small, targeted fix for the race in the scheduler",
+    "Enable a fix for the race condition",
+    "Task: Add a fix for login crash",
+    "ADD A FIX FOR LOGIN CRASH",
+    "- [ ] Build a patch for the exporter",
+  ])("true fix request %j → bugfix", (context) => {
+    expect(typeOf(context)).toBe("bugfix");
+  });
+
+  it.each([
+    "Build a video patching feature",
+    "Build a fix notification UI",
+    "Add a fix notification",
+    "Add a fix notification for the settings UI",
+    "Add a login fix notification email",
+    "Create a fix version bump workflow",
+    "Build a patch pipeline for releases",
+    "Implement a fix status badge on the dashboard",
+    "Build a patching step for the exporter",
+    REPORTED,
+  ])("fix as a noun modifier, not the thing asked for: %j → feature", (context) => {
+    expect(typeOf(context)).toBe("feature");
+  });
+
+  it("a fix in a later or negated clause is not what the verb asks for", () => {
+    expect(typeOf("Build a login form; the fix for the crash ships separately")).toBe("feature");
+    expect(typeOf("Add a feature flag, not a fix for the crash")).toBe("feature");
+    expect(typeOf("Add a setting to disable the fix for the crash")).toBe("feature");
+    expect(typeOf("Add no fix for the crash: it is intended behaviour")).toBe("feature");
+    expect(typeOf("Build a new parser. No fix for the old one is needed.")).toBe("feature");
+    expect(typeOf("Create a report of fixes for the release notes")).toBe("feature");
+  });
+
+  it("the object window is finite: more words than it admits fall back to the count", () => {
+    // Five object words before the fix noun is one past FIX_OBJECT_WINDOW_WORDS.
+    expect(typeOf("Add a tiny little quick small fix for the crash")).toBe("feature");
+    expect(typeOf("Add a tiny little quick fix for the crash")).toBe("bugfix");
+  });
+
+  it("an ask for tests stays testing", () => {
+    expect(typeOf("Add unit tests for login")).toBe("testing");
+    expect(typeOf("Add tests for the fix to the login crash")).toBe("testing");
+  });
+});
