@@ -3,6 +3,8 @@
 // KyaniteLabs | Time Estimation for LLMs
 // ---------------------------------------------------------------------------
 
+import type { TIME_UNITS } from "../lib/units.js";
+
 // ---- Primitives & Enums ---------------------------------------------------
 
 /** How urgent the estimate window is, used for PERT output categorization. */
@@ -11,8 +13,8 @@ export type UrgencyCategory = "short" | "medium" | "long";
 /** Confidence qualifier attached to estimates and forecasts. */
 export type ConfidenceLevel = "likely" | "optimistic" | "pessimistic";
 
-/** Time units understood across all estimation tools. */
-export type TimeUnit = "hours" | "days" | "weeks" | "months";
+/** Time units understood across all estimation tools — derived from the single unit table in lib/units.ts, so the type, the zod enum and the hour conversion cannot drift. */
+export type TimeUnit = (typeof TIME_UNITS)[number];
 
 // ---- Branded Types (Matt Pocock Pattern) ----------------------------------
 

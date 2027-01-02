@@ -7,12 +7,13 @@
 // ---------------------------------------------------------------------------
 
 import { z } from "zod";
+import { TIME_UNITS } from "../lib/units.js";
 
 // ---- Shared enum schemas --------------------------------------------------
 
 export const timeUnitEnum = z
-  .enum(["hours", "days", "weeks", "months"])
-  .describe("Time unit used throughout the estimation result.");
+  .enum(TIME_UNITS)
+  .describe("Time unit used throughout the estimation result (minutes = 1/60 h; days=8h, weeks=40h, months=160h work periods). The ledger and every calibration read stay hour-denominated through the shared unit table in lib/units.ts.");
 
 export const taskTypeEnum = z
   .enum([
@@ -91,7 +92,7 @@ const sessionIdField = z
 export const actualUnitEnum = z
   .enum(["minutes", "hours", "days", "weeks"])
   .describe(
-    "Unit actual_hours is expressed in. Normalized to hours at ingest (days=8h, weeks=40h workday convention, matching estimation.ts's toHours()). Defaults to hours when omitted."
+    "Unit actual_hours is expressed in. Normalized to hours at ingest through the shared unit table in lib/units.ts (days=8h, weeks=40h work periods, minutes=1/60h — the same table pert_estimate uses). Defaults to hours when omitted."
   );
 
 export const calibrationProvenanceEnum = z

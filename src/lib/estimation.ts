@@ -9,19 +9,9 @@ import type {
   ToolResult,
   TimeUnit,
 } from "../types/index.js";
-import { assertNever } from "../types/index.js";
+import { estimateUnitToHours } from "./units.js";
 import { getUrgencyCategory } from "./internal/urgency.js";
 import { captureHistogram } from "./monte-carlo-histogram.js";
-
-function toHours(value: number, unit: TimeUnit): number {
-  switch (unit) {
-    case "hours": return value;
-    case "days": return value * 8;
-    case "weeks": return value * 40;
-    case "months": return value * 160;
-    default: return assertNever(unit);
-  }
-}
 
 export function pertEstimate(
   optimistic: number,
@@ -43,7 +33,7 @@ export function pertEstimate(
   const expected = (optimistic + 4 * mostLikely + pessimistic) / 6;
   const stdDev = (pessimistic - optimistic) / 6;
   const variance = stdDev * stdDev;
-  const expectedHours = toHours(expected, unit);
+  const expectedHours = estimateUnitToHours(expected, unit);
 
   if (!Number.isFinite(expected) || !Number.isFinite(stdDev)) {
     return { ok: false, error: { isError: true, message: "Computation produced invalid result.", retryHint: "Ensure all inputs are finite numbers and optimistic <= mostLikely <= pessimistic." } };

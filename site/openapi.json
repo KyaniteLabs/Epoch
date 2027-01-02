@@ -870,6 +870,7 @@
                     "description": "Time unit for all three PERT estimates.",
                     "type": "string",
                     "enum": [
+                      "minutes",
                       "hours",
                       "days",
                       "weeks",
@@ -989,6 +990,7 @@
                             "unit": {
                               "type": "string",
                               "enum": [
+                                "minutes",
                                 "hours",
                                 "days",
                                 "weeks",
@@ -3475,7 +3477,7 @@
                       "days",
                       "weeks"
                     ],
-                    "description": "Unit actual_hours is expressed in. Normalized to hours at ingest (days=8h, weeks=40h workday convention, matching estimation.ts's toHours()). Defaults to hours when omitted."
+                    "description": "Unit actual_hours is expressed in. Normalized to hours at ingest through the shared unit table in lib/units.ts (days=8h, weeks=40h work periods, minutes=1/60h — the same table pert_estimate uses). Defaults to hours when omitted."
                   },
                   "calibration_provenance": {
                     "type": "string",
@@ -3739,7 +3741,7 @@
                             "days",
                             "weeks"
                           ],
-                          "description": "Unit actual_hours is expressed in. Normalized to hours at ingest (days=8h, weeks=40h workday convention, matching estimation.ts's toHours()). Defaults to hours when omitted."
+                          "description": "Unit actual_hours is expressed in. Normalized to hours at ingest through the shared unit table in lib/units.ts (days=8h, weeks=40h work periods, minutes=1/60h — the same table pert_estimate uses). Defaults to hours when omitted."
                         },
                         "calibration_provenance": {
                           "type": "string",
@@ -4307,6 +4309,20 @@
                   "actual_hours": {
                     "type": "number",
                     "exclusiveMinimum": 0
+                  },
+                  "unit": {
+                    "type": "string",
+                    "enum": [
+                      "minutes",
+                      "hours",
+                      "days",
+                      "weeks"
+                    ],
+                    "description": "Unit actual_hours is expressed in; normalized to hours at ingest (minutes = 1/60 h, days = 8h, weeks = 40h). Defaults to hours when omitted. Unrecognized values are rejected with 400."
+                  },
+                  "calibration_provenance": {
+                    "type": "string",
+                    "description": "Optional provenance label; must be a recognized value or the request is rejected."
                   },
                   "notes": {
                     "type": "string"

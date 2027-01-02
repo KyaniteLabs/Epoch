@@ -13,6 +13,7 @@ import {
   parseDuration,
 } from "../lib/temporal.js";
 import { waitBound } from "../lib/wait-bound.js";
+import { estimateUnitToHours, hoursToEstimateUnit, TIME_UNITS, type TimeUnit } from "../lib/units.js";
 import { addBusinessDays, countBusinessDays, holidayRegistry } from "../lib/calendar.js";
 import { dispatchTimeMath } from "../lib/internal/time-math-dispatch.js";
 import {
@@ -228,7 +229,7 @@ const pertOutput = {
     stdDeviation: { type: "number" },
     confidence95: { type: "array", items: { type: "number" }, description: "95% confidence interval [lower, upper]" },
     confidence99: { type: "array", items: { type: "number" }, description: "99% confidence interval [lower, upper]" },
-    unit: { type: "string", enum: ["hours", "days", "weeks", "months"] },
+    unit: { type: "string", enum: [...TIME_UNITS] },
     urgencyCategory: { type: "string", enum: ["short", "medium", "long"] },
     riskLevel: { type: "string", enum: ["low", "medium", "high"], description: "Estimation risk based on spread between optimistic and pessimistic" },
     humanReadable: { type: "string", description: "Human-readable summary. Leads with the calibrated P80 interval when one could be computed, followed by the point estimate." },
@@ -504,15 +505,13 @@ const timeMathOutput = {
 // adjustedEstimate keeps its existing name and shape (PRD dual-field rule,
 // one minor version) and every estimate field is labeled via `basisNote`.
 
-/** Mirrors calibration-factors.ts's extractPertEstimatedHours unit table, for converting a pert_estimate value to/from hours so empirical (hours-denominated) ratio quantiles can be applied regardless of the caller's chosen `unit`. */
-const HOURS_PER_UNIT: Record<string, number> = { hours: 1, days: 8, weeks: 40, months: 160 };
-
-function toHoursForUnit(value: number, unit: string): number {
-  return value * (HOURS_PER_UNIT[unit] ?? 1);
+/** Converts a pert_estimate value to/from hours through the shared unit table (lib/units.ts) so empirical (hours-denominated) ratio quantiles can be applied regardless of the caller's chosen `unit`; no local copy and no silent hours fallback for an unknown unit. */
+function toHoursForUnit(value: number, unit: TimeUnit): number {
+  return estimateUnitToHours(value, unit);
 }
 
-function fromHoursForUnit(hours: number, unit: string): number {
-  return hours / (HOURS_PER_UNIT[unit] ?? 1);
+function fromHoursForUnit(hours: number, unit: TimeUnit): number {
+  return hoursToEstimateUnit(hours, unit);
 }
 
 function round2(value: number): number {
@@ -520,7 +519,7 @@ function round2(value: number): number {
 }
 
 /** Convert an hours-denominated Interval back to the caller's unit, rounding for display. */
-function intervalToUnit(interval: { lower: number; upper: number }, unit: string): { lower: number; upper: number } {
+function intervalToUnit(interval: { lower: number; upper: number }, unit: TimeUnit): { lower: number; upper: number } {
   return { lower: round2(fromHoursForUnit(interval.lower, unit)), upper: round2(fromHoursForUnit(interval.upper, unit)) };
 }
 
@@ -782,8 +781,12 @@ Use when estimating task duration with uncertain outcomes.`,
 
       // Cross-check with reference class for AI-native workflows
       if (p.ai_native >= 0.7 && p.task_type) {
+        // The 1/4/8/20 scope thresholds and reference_class_estimate's output
+        // are hours-shaped, so compare on the hour basis whatever unit the
+        // caller chose — a 41-minute PERT is a sub-hour task, not a 41-hour one.
+        const expectedHours = toHoursForUnit(result.data.expected, p.unit);
         const scope = inferScopeFromComplexity(
-          result.data.expected <= 1 ? 1 : result.data.expected <= 4 ? 2 : result.data.expected <= 8 ? 3 : result.data.expected <= 20 ? 4 : 5,
+          expectedHours <= 1 ? 1 : expectedHours <= 4 ? 2 : expectedHours <= 8 ? 3 : expectedHours <= 20 ? 4 : 5,
         );
         const records = getCalibrationData(undefined, p.task_type, 90, "reference_class_estimate");
         const refResult = referenceClassEstimate(records, p.task_type, 3, scope, true);

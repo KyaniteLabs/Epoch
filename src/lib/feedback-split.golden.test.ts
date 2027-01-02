@@ -47,7 +47,7 @@ const stable = (value: unknown): string =>
 describe("pure conversion golden", () => {
   it("ESTIMATE_UNIT_TO_HOURS mapping (exported conversion authority)", () => {
     expect(stable(ESTIMATE_UNIT_TO_HOURS)).toBe(
-      stable({ hours: 1, days: 8, weeks: 40, months: 160 }),
+      stable({ minutes: 1 / 60, hours: 1, days: 8, weeks: 40, months: 160 }),
     );
   });
 

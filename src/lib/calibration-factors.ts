@@ -2,6 +2,7 @@ import type { HistoricalRecord } from "../types/index.js";
 import { loadLedgerWithOverlays } from "./ledger.js";
 import { isExcluded } from "./exclusion.js";
 import { classifyCalibrationRecord } from "./feedback-analytics.js";
+import { recordedEstimateValueToHours } from "./units.js";
 import { canonicalizeToolName } from "./tool-aliases.js";
 import { calibrationTaskCounts } from "./calibration-provenance.js";
 import type { CalibrationTaskCounts } from "./calibration-provenance.js";
@@ -224,19 +225,10 @@ export function isPertLearnedCorrectionEnabled(): boolean {
   return raw === "1" || raw === "true";
 }
 
-/** Extract estimated hours from a pert_estimate output shape ({ expected, unit }). */
+/** Extract estimated hours from a pert_estimate output shape ({ expected, unit }) through the shared unit table: no unit field means hours (legacy rows), an unrecognized unit returns null so the row is skipped instead of corrupting calibration. */
 function extractPertEstimatedHours(outputs: Record<string, unknown>): number | null {
   if (typeof outputs["expected"] !== "number") return null;
-  const expected = outputs["expected"];
-  const unit = outputs["unit"];
-  if (typeof unit !== "string") return expected;
-  switch (unit) {
-    case "hours": return expected;
-    case "days": return expected * 8;
-    case "weeks": return expected * 40;
-    case "months": return expected * 160;
-    default: return null; // unrecognized unit — skip to avoid corrupting calibration
-  }
+  return recordedEstimateValueToHours(outputs["expected"], outputs["unit"]);
 }
 
 /**

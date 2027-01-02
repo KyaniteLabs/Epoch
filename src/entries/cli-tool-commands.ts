@@ -107,7 +107,7 @@ export const TOOL_COMMANDS: readonly ToolCommandSpec[] = [
 			{ flags: "--optimistic <n>", description: "Best-case duration", key: "optimistic", required: true, parse: "float", include: "always" },
 			{ flags: "--most-likely <n>", description: "Most probable duration", key: "most_likely", required: true, parse: "float", include: "always" },
 			{ flags: "--pessimistic <n>", description: "Worst-case duration", key: "pessimistic", required: true, parse: "float", include: "always" },
-			{ flags: "--unit <unit>", description: "Time unit (hours|days|weeks|months)", key: "unit", defaultValue: "hours", include: "always" },
+			{ flags: "--unit <unit>", description: "Time unit (minutes|hours|days|weeks|months; minutes = 1/60 h, ledger stays hour-denominated)", key: "unit", defaultValue: "hours", include: "always" },
 		],
 	},
 	{

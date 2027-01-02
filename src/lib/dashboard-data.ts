@@ -31,6 +31,7 @@ import {
 } from "./feedback.js";
 import { computeAccuracyTrend } from "./accuracy-trend.js";
 import { computeIntervalCoverage } from "./coverage.js";
+import { recordedEstimateValueToHours } from "./units.js";
 import {
   isPertLearnedCorrectionEnabled,
   computeToolTaskCorrectionFactors,
@@ -186,19 +187,10 @@ interface PertBacktestPair {
   readonly completedAt: string;
 }
 
-/** Mirrors calibration-factors.ts's extractPertEstimatedHours / scripts/backtest-pert-correction.mjs's copy of the same shape logic. */
+/** Extract estimated hours from a pert_estimate output shape through the shared unit table (lib/units.ts — the same authority calibration-factors.ts reads); scripts/backtest-pert-correction.mjs mirrors this shape logic. */
 function extractPertEstimatedHours(outputs: Record<string, unknown>): number | null {
   if (typeof outputs["expected"] !== "number") return null;
-  const expected = outputs["expected"];
-  const unit = outputs["unit"];
-  if (typeof unit !== "string") return expected;
-  switch (unit) {
-    case "hours": return expected;
-    case "days": return expected * 8;
-    case "weeks": return expected * 40;
-    case "months": return expected * 160;
-    default: return null;
-  }
+  return recordedEstimateValueToHours(outputs["expected"], outputs["unit"]);
 }
 
 function loadPertBacktestPairs(): PertBacktestPair[] {

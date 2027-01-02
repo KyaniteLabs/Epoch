@@ -6,6 +6,7 @@ import { getConnInfo } from "@hono/node-server/conninfo";
 import { dispatch, listTools, TOOL_NAMES, TOOL_REGISTRY } from "../dispatcher/index.js";
 import { TOOL_COUNT } from "../lib/tool-aliases.js";
 import { recordActualDetailed, getPendingEstimates, batchRecordActuals, getFeedbackHealthReport, UNIT_SUSPECT_FLAG_HINT } from "../lib/feedback.js";
+import { actualUnitEnum, calibrationProvenanceEnum } from "../schemas/index.js";
 import type { BatchActualEntry } from "../lib/feedback.js";
 import { getTelemetry, resetTelemetry } from "../lib/telemetry.js";
 import { receiveTelemetry } from "../lib/telemetry-receiver.js";
@@ -389,6 +390,12 @@ const feedbackRecordActualPath = {
             properties: {
               estimate_id: { type: "string" },
               actual_hours: { type: "number", exclusiveMinimum: 0 },
+              unit: {
+                type: "string",
+                enum: ["minutes", "hours", "days", "weeks"],
+                description: "Unit actual_hours is expressed in; normalized to hours at ingest (minutes = 1/60 h, days = 8h, weeks = 40h). Defaults to hours when omitted. Unrecognized values are rejected with 400.",
+              },
+              calibration_provenance: { type: "string", description: "Optional provenance label; must be a recognized value or the request is rejected." },
               notes: { type: "string" },
             },
           },
@@ -893,7 +900,29 @@ export function createApiApp(): Hono {
     }
 
     const notes = record["notes"] as string | undefined;
-    const result = recordActualDetailed(estimateId, actualHours, notes);
+    // `unit` and `calibration_provenance` are part of recordActualSchema (MCP
+    // path) but were silently dropped here, so a minutes actual sent over REST
+    // was stored as hours. Validate instead of ignoring: an unrecognized value
+    // is a 400, never a silent fallback to hours.
+    const unitResult = actualUnitEnum.optional().safeParse(record["unit"]);
+    if (!unitResult.success) {
+      return c.json({
+        ok: false,
+        error: {
+          isError: true,
+          message: "unit must be one of minutes|hours|days|weeks (the unit actual_hours is expressed in).",
+          retryHint: "Send unit: 'minutes' with actual_hours: 45, or omit unit for hours.",
+        },
+      }, 400);
+    }
+    const provenanceResult = calibrationProvenanceEnum.optional().safeParse(record["calibration_provenance"]);
+    if (!provenanceResult.success) {
+      return c.json({
+        ok: false,
+        error: { isError: true, message: "calibration_provenance is not a recognized value.", retryHint: "Omit it unless the value came from the feedback health report." },
+      }, 400);
+    }
+    const result = recordActualDetailed(estimateId, actualHours, notes, unitResult.data, provenanceResult.data);
     if (!result.ok) {
       const status = result.reason === "duplicate"
         ? 409
